@@ -192,40 +192,61 @@ export function policyForPlan(plan: string): { watermark: boolean; size: ImageSi
 type Admin = NonNullable<ReturnType<typeof getSupabaseAdmin>>;
 
 let seededDay: string | null = null;
-let seeding: Promise<void> | null = null;
+let seeding: Promise<boolean> | null = null;
+
+export interface GenerationSeedRow {
+  status: string | null;
+  output_size: string | null;
+  options: unknown;
+}
+
+/**
+ * Fold today's `generations` rows into guard counters. Attempts come from
+ * `options.attempts`, which the route writes when a request finishes (a
+ * request can make up to GEMINI_MAX_ATTEMPTS calls); a row without it counts
+ * as one attempt. Successes and cost come only from `succeeded` rows.
+ */
+export function seedCountsFromRows(rows: GenerationSeedRow[]): { requests: number; attempts: number; costUsd: number } {
+  let requests = 0;
+  let attempts = 0;
+  let costUsd = 0;
+  for (const r of rows) {
+    const opt = r.options && typeof r.options === "object" ? (r.options as Record<string, unknown>) : {};
+    const a = Number(opt.attempts);
+    attempts += Number.isInteger(a) && a > 0 ? a : 1;
+    if (r.status === "succeeded") {
+      requests += 1;
+      costUsd += geminiGuard.costFor(r.output_size === "2K" ? "2K" : "1K");
+    }
+  }
+  return { requests, attempts, costUsd };
+}
 
 /**
  * On the first request of a day, count today's `generations` rows so a restart
- * (or a redeploy) cannot reset the daily ceilings. Best effort: a DB error
- * leaves the counters as they are and retries on the next request.
+ * (or a redeploy) cannot reset the daily ceilings. Returns false when the
+ * counters could NOT be seeded; the route then fails closed with 503 and the
+ * next request retries (Checker LOW-2: counters must never silently start at 0).
  */
-async function seedGuardFromDb(admin: Admin): Promise<void> {
-  if (!geminiGuard.needsSeed(seededDay)) return;
+export async function seedGuardFromDb(admin: Admin): Promise<boolean> {
+  if (!geminiGuard.needsSeed(seededDay)) return true;
   if (seeding) return seeding;
   seeding = (async () => {
     const day = geminiGuard.currentDay;
     const { data, error } = await admin
       .from("generations")
-      .select("status,output_size")
+      .select("status,output_size,options")
       .gte("created_at", `${day}T00:00:00Z`)
       .limit(5000);
     if (error) {
-      console.warn(`[Stage] guard seed failed: ${error.message}`);
-      return;
+      console.warn(`[Stage] guard seed failed (staging stays paused until it succeeds): ${error.message}`);
+      return false;
     }
-    let requests = 0;
-    let attempts = 0;
-    let costUsd = 0;
-    for (const r of (data ?? []) as Array<{ status: string | null; output_size: string | null }>) {
-      attempts += 1;
-      if (r.status === "succeeded") {
-        requests += 1;
-        costUsd += geminiGuard.costFor(r.output_size === "2K" ? "2K" : "1K");
-      }
-    }
-    geminiGuard.seed({ requests, attempts, costUsd });
+    const counts = seedCountsFromRows((data ?? []) as GenerationSeedRow[]);
+    geminiGuard.seed(counts);
     seededDay = day;
-    console.log(`[Stage] guard seeded day=${day} successes=${requests} attempts=${attempts} est_cost_usd=${costUsd.toFixed(2)}`);
+    console.log(`[Stage] guard seeded day=${day} successes=${counts.requests} attempts=${counts.attempts} est_cost_usd=${counts.costUsd.toFixed(2)}`);
+    return true;
   })().finally(() => {
     seeding = null;
   });
@@ -339,8 +360,12 @@ stageRouter.post("/", async (c) => {
     return c.json({ error: "unauthorized", message: "Invalid or expired token" }, 401);
   }
 
-  // Seed the daily counters from the DB on the first request of the day.
-  await seedGuardFromDb(admin);
+  // Seed the daily counters from the DB on the first request of the day. If
+  // that fails we do not know today's spend, so refuse rather than start at 0.
+  if (!(await seedGuardFromDb(admin))) {
+    c.header("Retry-After", "30");
+    return c.json({ error: "staging_paused", message: "Staging is temporarily paused. Please try again later." }, 503);
+  }
 
   // ── 4. Body size gate before buffering anything ───────────────────────────
   const declaredLength = Number(c.req.header("Content-Length") ?? "0");
@@ -545,6 +570,10 @@ stageRouter.post("/", async (c) => {
     }
 
     // ── 9b. Observability row (best effort) ─────────────────────────────────
+    // `options.attempts` is filled in when the request finishes so the daily
+    // guard seed counts attempts, not rows. `created_at` is re-stamped on a
+    // retried request_id so the row belongs to the day it was last attempted.
+    const genOptions = { declutter_only: fields.declutter_only, size: policy.size, watermark: policy.watermark, source: fields.source ?? "proxy", ledger_key: ledgerKey };
     {
       const { data: gen, error: genErr } = await admin
         .from("generations")
@@ -556,12 +585,13 @@ stageRouter.post("/", async (c) => {
             listing_id: listingId,
             room_type: fields.room_type,
             style: fields.style,
-            options: { declutter_only: fields.declutter_only, size: policy.size, watermark: policy.watermark, source: fields.source ?? "proxy", ledger_key: ledgerKey },
+            options: genOptions,
             model: env.GEMINI_MODEL,
             input_bytes: buf.length,
             output_size: policy.size,
             status: "running",
             error: null,
+            created_at: new Date(startedAt).toISOString(),
           },
           { onConflict: "user_id,request_id" },
         )
@@ -593,7 +623,12 @@ stageRouter.post("/", async (c) => {
       if (generationId) {
         await admin
           .from("generations")
-          .update({ status: "refunded", error: `${gerr.code}`.slice(0, 200), latency_ms: Date.now() - startedAt })
+          .update({
+            status: "refunded",
+            error: `${gerr.code}`.slice(0, 200),
+            latency_ms: Date.now() - startedAt,
+            options: { ...genOptions, attempts: gerr.attempts },
+          })
           .eq("id", generationId);
       }
 
@@ -653,6 +688,7 @@ stageRouter.post("/", async (c) => {
           status: "succeeded",
           latency_ms: latencyMs,
           output_size: result.sizeRequested,
+          options: { ...genOptions, attempts: result.attempts },
           error: persisted.status === "ready" ? null : `storage:${persisted.error}`.slice(0, 200),
         })
         .eq("id", generationId);

@@ -166,6 +166,8 @@ export class GeminiError extends Error {
   code: GeminiErrorCode;
   status: number | undefined;
   retryable: boolean;
+  /** HTTP attempts actually made before this error (0 when refused before any call). Recorded on the generations row so the daily seed is exact. */
+  attempts = 0;
   constructor(code: GeminiErrorCode, message: string, status?: number, retryable = false) {
     // Google's error text can echo request details; keep it short and scrubbed.
     super(redact(message).slice(0, 300));
@@ -274,10 +276,11 @@ export async function generateStagedImage(
   },
   deps: GeminiDeps = {},
 ): Promise<GeminiImageResult> {
-  const apiKey = deps.apiKey ?? env.GEMINI_API_KEY;
-  if (!apiKey) {
+  const maybeKey = deps.apiKey ?? env.GEMINI_API_KEY;
+  if (!maybeKey) {
     throw new GeminiError("not_configured", "GEMINI_API_KEY is not set");
   }
+  const apiKey: string = maybeKey;
   if (!isImageSize(params.size)) {
     throw new GeminiError("not_configured", "Unsupported image size requested");
   }
@@ -320,6 +323,14 @@ export async function generateStagedImage(
   let lastError: GeminiError | null = null;
   let attemptsMade = 0;
 
+  try {
+    return await run();
+  } catch (err) {
+    if (err instanceof GeminiError) err.attempts = attemptsMade;
+    throw err;
+  }
+
+  async function run(): Promise<GeminiImageResult> {
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const started = Date.now();
     const attemptMs = Math.min(perAttemptMs, remaining());
@@ -440,4 +451,5 @@ export async function generateStagedImage(
   }
 
   throw lastError ?? new GeminiError("upstream_error", "Gemini request failed");
+  }
 }

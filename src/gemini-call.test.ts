@@ -107,6 +107,27 @@ describe("Gemini retry amplification", () => {
     expect(calls).toHaveLength(2);
   });
 
+  test("a thrown GeminiError carries the number of HTTP attempts made (seed accuracy, Checker LOW-2)", async () => {
+    const { fetch } = fakeFetch([
+      { status: 503, body: { error: { code: 503, message: "overloaded" } } },
+      { status: 503, body: { error: { code: 503, message: "overloaded" } } },
+    ]);
+    const { g } = guard();
+    let err: unknown;
+    try {
+      await generateStagedImage({ imageBase64: IMG, mimeType: "image/jpeg", prompt: "p", size: "1K" }, { fetch, guard: g, apiKey: FAKE_KEY, sleep: noSleep });
+    } catch (e) { err = e; }
+    expect(err).toBeInstanceOf(GeminiError);
+    expect((err as GeminiError).attempts).toBe(2);
+
+    // Refused before any HTTP call → 0 attempts.
+    g.trip();
+    try {
+      await generateStagedImage({ imageBase64: IMG, mimeType: "image/jpeg", prompt: "p", size: "1K" }, { fetch, guard: g, apiKey: FAKE_KEY, sleep: noSleep });
+    } catch (e) { err = e; }
+    expect((err as GeminiError).attempts).toBe(0);
+  });
+
   test("an open breaker stops the call before any HTTP request and surfaces as 'paused'", async () => {
     const { fetch, calls } = fakeFetch([{ status: 200, body: okBody }]);
     const { g } = guard({ breakerThreshold: 1 });

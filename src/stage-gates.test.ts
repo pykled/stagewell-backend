@@ -4,7 +4,15 @@
  */
 import { describe, expect, test, afterEach } from "bun:test";
 import { Hono } from "hono";
-import { stageRouter, limiters, isUserAttributableFailure, refundCapExceeded, recordRefundedAttempt } from "./routes/stage";
+import {
+  stageRouter,
+  limiters,
+  isUserAttributableFailure,
+  refundCapExceeded,
+  recordRefundedAttempt,
+  seedCountsFromRows,
+  seedGuardFromDb,
+} from "./routes/stage";
 import { geminiGuard, GeminiError } from "./lib/gemini";
 import { secretMatches, createSmartleadRouter } from "./routes/webhook-smartlead";
 
@@ -95,6 +103,37 @@ describe("Refunded-attempt caps (Checker MED-1)", () => {
   });
 });
 
+describe("Guard seeding from the generations table (Checker LOW-2)", () => {
+  test("attempts come from options.attempts (1 when absent); successes and cost only from succeeded rows", () => {
+    const counts = seedCountsFromRows([
+      { status: "succeeded", output_size: "2K", options: { attempts: 2 } },
+      { status: "refunded", output_size: "1K", options: { attempts: 2 } },
+      { status: "running", output_size: "1K", options: null },
+      { status: "failed", output_size: null, options: { attempts: "bogus" } },
+    ]);
+    expect(counts.requests).toBe(1);
+    expect(counts.attempts).toBe(6);
+    expect(counts.costUsd).toBeCloseTo(geminiGuard.costFor("2K"), 6);
+  });
+
+  // Minimal fake of the supabase-js query chain used by the seed.
+  const fakeAdmin = (result: { data: unknown[] | null; error: { message: string } | null }) =>
+    ({ from: () => ({ select: () => ({ gte: () => ({ limit: async () => result }) }) }) }) as unknown as Parameters<typeof seedGuardFromDb>[0];
+
+  test("a failed seed query fails closed (false) and is retried; a good one seeds and returns true", async () => {
+    const before = geminiGuard.snapshot();
+    expect(await seedGuardFromDb(fakeAdmin({ data: null, error: { message: "boom" } }))).toBe(false);
+    expect(geminiGuard.snapshot().attempts).toBe(before.attempts); // nothing changed, nothing marked seeded
+    expect(
+      await seedGuardFromDb(fakeAdmin({ data: [{ status: "succeeded", output_size: "1K", options: { attempts: 2 } }], error: null })),
+    ).toBe(true);
+    expect(geminiGuard.snapshot().requests).toBeGreaterThanOrEqual(1);
+    expect(geminiGuard.snapshot().attempts).toBeGreaterThanOrEqual(2);
+    // Already seeded for today → true without another query.
+    expect(await seedGuardFromDb(fakeAdmin({ data: null, error: { message: "must not be called" } }))).toBe(true);
+  });
+});
+
 describe("Smartlead webhook auth", () => {
   test("secretMatches is exact and constant-time safe for mismatched lengths", () => {
     expect(secretMatches("abc", "abc")).toBe(true);
@@ -117,6 +156,18 @@ describe("Smartlead webhook auth", () => {
     });
     expect(ok.status).toBe(200);
     expect(await ok.json()).toMatchObject({ ok: true, ignored: "OTHER" });
+  });
+
+  test("the secret is also accepted in an x-smartlead-secret header so it can stay out of URL logs (Checker INFO)", async () => {
+    const r = new Hono().route("/api/smartlead", createSmartleadRouter({ getSecret: () => "s3cret", isProduction: () => true }));
+    const ok = await r.request("/api/smartlead/reply", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-smartlead-secret": "s3cret" },
+      body: JSON.stringify({ event_type: "OTHER" }),
+    });
+    expect(ok.status).toBe(200);
+    const bad = await r.request("/api/smartlead/reply", { method: "POST", headers: { "x-smartlead-secret": "wrong" }, body: "{}" });
+    expect(bad.status).toBe(401);
   });
 
   test("oversized payloads are rejected", async () => {
