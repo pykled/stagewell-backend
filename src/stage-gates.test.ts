@@ -53,6 +53,13 @@ describe("POST /api/stage gates", () => {
   });
 });
 
+describe("Per-user hourly window (Checker MED-2)", () => {
+  test("default is 60/h again so a sequential batch of 31+ photos does not stop at photo 31", () => {
+    expect(limiters.userHour.max).toBe(60);
+    expect(limiters.userHour.windowMs).toBe(60 * 60 * 1000);
+  });
+});
+
 describe("Refunded-attempt caps (Checker MED-1)", () => {
   test("user-attributable refunds are capped per user per day; other users unaffected", () => {
     const u = "user-med1";

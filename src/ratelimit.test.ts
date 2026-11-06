@@ -15,6 +15,19 @@ describe("SlidingWindowLimiter", () => {
     expect(lim.take("a")).toBe(true);
   });
 
+  test("untake gives back the most recent slot (replays / 409s must not count) (Checker MED-2)", () => {
+    let t = 1_000_000;
+    const lim = new SlidingWindowLimiter(2, 60_000, () => t);
+    expect(lim.take("u")).toBe(true);
+    expect(lim.take("u")).toBe(true);
+    expect(lim.take("u")).toBe(false);
+    lim.untake("u");
+    expect(lim.count("u")).toBe(1);
+    expect(lim.take("u")).toBe(true);
+    lim.untake("nobody"); // harmless on an unknown key
+    expect(lim.count("nobody")).toBe(0);
+  });
+
   test("sweep drops idle keys", () => {
     let t = 0;
     const lim = new SlidingWindowLimiter(1, 1000, () => t);

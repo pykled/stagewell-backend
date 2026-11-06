@@ -132,7 +132,7 @@ export const limiters = {
   ipMinute: new SlidingWindowLimiter(num(env.STAGE_RATE_LIMIT_PER_IP_PER_MINUTE, 20), MINUTE),
   ipHour: new SlidingWindowLimiter(num(env.STAGE_RATE_LIMIT_PER_IP_PER_HOUR, 120), HOUR),
   ipUnauth: new SlidingWindowLimiter(num(env.STAGE_UNAUTH_PER_IP_PER_MINUTE, 30), MINUTE),
-  userHour: new SlidingWindowLimiter(num(env.STAGE_RATE_LIMIT_PER_HOUR, 30), HOUR),
+  userHour: new SlidingWindowLimiter(num(env.STAGE_RATE_LIMIT_PER_HOUR, 60), HOUR),
   userInflight: new InflightLimiter(num(env.STAGE_MAX_INFLIGHT_PER_USER, 2)),
   /** Refunded attempts the user caused, per user / per IP, rolling 24 h (Checker MED-1). */
   userRefundDay: new SlidingWindowLimiter(num(env.STAGE_MAX_REFUNDED_PER_USER_PER_DAY, 10), 24 * HOUR),
@@ -420,6 +420,7 @@ stageRouter.post("/", async (c) => {
   }
   if (refundCapExceeded(user.id, ip)) {
     limiters.userInflight.release(user.id);
+    limiters.userHour.untake(user.id);
     console.warn(`[Stage] rate limited user=${user.id} ${ipTag(ip)} reason=refund_cap`);
     c.header("Retry-After", "3600");
     return c.json({ error: "rate_limited", message: "Too many photos could not be staged today. Please try again later." }, 429);
@@ -469,7 +470,9 @@ stageRouter.post("/", async (c) => {
     if (consume.status === "already_processed") {
       // (a) Finished before and stored → replay without regenerating or charging.
       const replay = await loadReplay(admin, user.id, requestId, fields.image_id);
+      // Replays and 409s never reach Gemini: give the hourly slot back (Checker MED-2).
       if (replay.stored) {
+        limiters.userHour.untake(user.id);
         const s = replay.stored;
         console.log(`[Stage] replay user=${user.id} req=${requestId} image=${s.imageId}`);
         return c.json({
@@ -488,6 +491,7 @@ stageRouter.post("/", async (c) => {
         });
       }
       if (replay.legacy) {
+        limiters.userHour.untake(user.id);
         console.log(`[Stage] legacy replay user=${user.id} req=${requestId}`);
         return c.json({
           request_id: requestId,
@@ -511,6 +515,7 @@ stageRouter.post("/", async (c) => {
         consume = await consumeCredit(admin, user.id, ledgerKey, ledgerMeta);
       } else {
         // (c) Consumed, not stored, not refunded → still running (or crashed mid-way).
+        limiters.userHour.untake(user.id);
         console.warn(`[Stage] in_progress user=${user.id} req=${requestId}`);
         return c.json(
           { error: "in_progress", message: "This photo is still being staged. Please wait a moment.", credits_remaining: consume.balance },

@@ -63,7 +63,8 @@ const envSchema = z.object({
   GEMINI_BREAKER_BILLING_COOLDOWN_MS: z.string().regex(/^\d+$/).catch("21600000"),
 
   // Staging proxy rate limits
-  STAGE_RATE_LIMIT_PER_HOUR: z.string().regex(/^\d+$/).catch("30"),
+  /** Per-user generations per hour. 60 = the pre-hardening default; replays and 409s are not counted (Checker MED-2). */
+  STAGE_RATE_LIMIT_PER_HOUR: z.string().regex(/^\d+$/).catch("60"),
   STAGE_MAX_INFLIGHT_PER_USER: z.string().regex(/^\d+$/).catch("2"),
   STAGE_RATE_LIMIT_PER_IP_PER_MINUTE: z.string().regex(/^\d+$/).catch("20"),
   STAGE_RATE_LIMIT_PER_IP_PER_HOUR: z.string().regex(/^\d+$/).catch("120"),

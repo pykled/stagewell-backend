@@ -29,6 +29,18 @@ export class SlidingWindowLimiter {
     return true;
   }
 
+  /**
+   * Give back the most recent slot for `key`. Used when a request turned out
+   * to be free (a replayed request_id, a 409) so it does not eat the hourly
+   * budget of a real batch (Checker MED-2).
+   */
+  untake(key: string): void {
+    const list = this.stamps.get(key);
+    if (!list || list.length === 0) return;
+    list.pop();
+    if (list.length === 0) this.stamps.delete(key);
+  }
+
   /** Events currently counted for `key`. */
   count(key: string): number {
     const t = this.now();
