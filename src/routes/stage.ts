@@ -35,9 +35,10 @@
  *   2. Gemini spend guard (daily request / cost ceilings, circuit breaker) → 503
  *   3. Supabase JWT verification
  *   4. body size, sniffed type, pixel dimensions
- *   5. per-user hourly window, per-user concurrency, per-user / per-IP daily
- *      cap on refunded attempts the caller caused (content block, no image, 4xx)
- *   6. credit consume (idempotent on request_id) — see idempotency notes below
+ *   5. per-user hourly window, per-user concurrency
+ *   6. plan read, then the plan-aware daily cap on abuse-shaped refunds
+ *      (content block, input-shaped Google 400); never `no_image` or outages
+ *   7. credit consume (idempotent on request_id) — see idempotency notes below
  *
  * Idempotency model (request_id is the client's key for one intent):
  *   - consume is keyed on request_id (ledger unique index).
@@ -135,10 +136,24 @@ export const limiters = {
   ipUnauth: new SlidingWindowLimiter(num(env.STAGE_UNAUTH_PER_IP_PER_MINUTE, 30), MINUTE),
   userHour: new SlidingWindowLimiter(num(env.STAGE_RATE_LIMIT_PER_HOUR, 60), HOUR),
   userInflight: new InflightLimiter(num(env.STAGE_MAX_INFLIGHT_PER_USER, 2)),
-  /** Refunded attempts the user caused, per user / per IP, rolling 24 h (Checker MED-1). */
-  userRefundDay: new SlidingWindowLimiter(num(env.STAGE_MAX_REFUNDED_PER_USER_PER_DAY, 10), 24 * HOUR),
-  ipRefundDay: new SlidingWindowLimiter(num(env.STAGE_MAX_REFUNDED_PER_IP_PER_DAY, 30), 24 * HOUR),
+  /**
+   * Abuse-shaped refunded attempts per user / per IP, rolling 24 h (Checker
+   * MED-1). The limiter `max` is the largest cap; refundCapExceeded() compares
+   * counts against the plan-specific cap (Checker MED-B / LOW-A).
+   */
+  userRefundDay: new SlidingWindowLimiter(
+    Math.max(num(env.STAGE_MAX_REFUNDED_PER_USER_PER_DAY, 10), num(env.STAGE_MAX_REFUNDED_PER_PAID_USER_PER_DAY, 100)),
+    24 * HOUR,
+  ),
+  ipRefundDay: new SlidingWindowLimiter(num(env.STAGE_MAX_REFUNDED_PER_IP_PER_DAY, 100), 24 * HOUR),
 };
+
+/** Daily caps on abuse-shaped refunds: free users, paid users, and per IP (free users only). */
+export const REFUND_CAPS = {
+  free: num(env.STAGE_MAX_REFUNDED_PER_USER_PER_DAY, 10),
+  paid: num(env.STAGE_MAX_REFUNDED_PER_PAID_USER_PER_DAY, 100),
+  ip: num(env.STAGE_MAX_REFUNDED_PER_IP_PER_DAY, 100),
+} as const;
 
 // Periodic sweep so the maps do not grow forever.
 setInterval(() => {
@@ -151,20 +166,42 @@ setInterval(() => {
 }, 10 * MINUTE).unref?.();
 
 /**
- * A refunded failure counts against the per-user / per-IP daily caps only when
- * the caller controls it: a content block, an empty response, or a Google 4xx
- * (bad image data). Timeouts, 5xx, network errors, 429s, billing and pauses are
- * service-side and must not lock a user out during an outage.
+ * Google 400s that are about OUR side (key, model, config, quota, region), not
+ * the caller's image. "API key not valid" is a 400 INVALID_ARGUMENT, so a bad
+ * key rotation would otherwise count against every user who tried (Checker MED-B).
+ */
+const SERVICE_SIDE_400 = /api[ _-]?key|API_KEY|model|quota|billing|permission|location|region|image_?config|image_?size|not (?:found|supported|enabled)|unsupported/i;
+
+/**
+ * A refunded failure counts against the daily refund caps only when it is
+ * abuse-shaped, i.e. the caller chose the input: a content block, or a Google
+ * 400 about the request body. `no_image` (a text-only reply) is model
+ * flakiness as often as user input and never counts (Checker MED-B); timeouts,
+ * 5xx, network errors, 429s, billing, pauses and service-side 400s are not
+ * the caller's doing and must never lock a user out.
  */
 export function isUserAttributableFailure(err: GeminiError): boolean {
-  if (err.code === "blocked" || err.code === "no_image") return true;
-  if (err.code === "upstream_error") return err.status !== undefined && err.status >= 400 && err.status < 500;
+  if (err.code === "blocked") return true;
+  if (err.code === "upstream_error") return err.status === 400 && !SERVICE_SIDE_400.test(err.message);
   return false;
 }
 
-/** True when either daily refund cap is already full; the request must not reach Gemini. */
-export function refundCapExceeded(userId: string, ip: string): boolean {
-  return limiters.userRefundDay.count(userId) >= limiters.userRefundDay.max || limiters.ipRefundDay.count(ip) >= limiters.ipRefundDay.max;
+/**
+ * True when the caller's daily refund cap is full; the request must not reach
+ * Gemini. Free users: per-user cap AND the shared per-IP cap. Paid users: a
+ * much higher per-user cap only; the IP cap is advisory for them because a
+ * carrier NAT or iCloud Private Relay egress is shared with strangers
+ * (Checker MED-B, LOW-A).
+ */
+export function refundCapExceeded(userId: string, ip: string, paid: boolean): boolean {
+  const userCount = limiters.userRefundDay.count(userId);
+  if (paid) return userCount >= REFUND_CAPS.paid;
+  return userCount >= REFUND_CAPS.free || limiters.ipRefundDay.count(ip) >= REFUND_CAPS.ip;
+}
+
+/** For paid users the IP cap only logs (LOW-A); true when it would have blocked a free user. */
+export function refundCapIpAdvisory(ip: string): boolean {
+  return limiters.ipRefundDay.count(ip) >= REFUND_CAPS.ip;
 }
 
 export function recordRefundedAttempt(userId: string, ip: string): void {
@@ -459,14 +496,6 @@ stageRouter.post("/", async (c) => {
     c.header("Retry-After", "600");
     return c.json({ error: "rate_limited", message: "Hourly staging limit reached" }, 429);
   }
-  if (refundCapExceeded(user.id, ip)) {
-    limiters.userInflight.release(user.id);
-    limiters.userHour.untake(user.id);
-    console.warn(`[Stage] rate limited user=${user.id} ${ipTag(ip)} reason=refund_cap`);
-    c.header("Retry-After", "3600");
-    return c.json({ error: "rate_limited", message: "Too many photos could not be staged today. Please try again later." }, 429);
-  }
-
   const startedAt = Date.now();
   const deadlineAt = startedAt + Number(env.STAGE_TOTAL_DEADLINE_MS);
   let creditConsumedNow = false;
@@ -504,6 +533,22 @@ stageRouter.post("/", async (c) => {
     }
     const plan = ((profile?.plan as string | null) ?? "free").toLowerCase();
     const policy = policyForPlan(plan);
+
+    // ── 7b. Daily refund cap, plan-aware (Checker MED-B / LOW-A) ────────────
+    // Still before any credit is consumed. The app (1.0.18) maps every 429 to
+    // its rate_limited copy, so the shape stays { error: "rate_limited", message }.
+    if (refundCapExceeded(user.id, ip, policy.paid)) {
+      limiters.userHour.untake(user.id);
+      console.warn(`[Stage] rate limited user=${user.id} plan=${plan} ${ipTag(ip)} reason=refund_cap`);
+      c.header("Retry-After", "3600");
+      return c.json(
+        { error: "rate_limited", message: "Too many photos could not be staged in the last 24 hours. Please try again later." },
+        429,
+      );
+    }
+    if (policy.paid && refundCapIpAdvisory(ip)) {
+      console.warn(`[Stage] refund ip cap reached but user is paid, allowing user=${user.id} plan=${plan} ${ipTag(ip)} reason=refund_cap_ip_advisory`);
+    }
 
     // ── 8. Consume credit (idempotent on request_id) ────────────────────────
     let consume = await consumeCredit(admin, user.id, requestId, ledgerMeta);

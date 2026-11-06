@@ -10,6 +10,7 @@ import {
   isUserAttributableFailure,
   refundCapExceeded,
   recordRefundedAttempt,
+  REFUND_CAPS,
   PRE_AUTH_RETRY_AFTER_S,
   seedCountsFromRows,
   seedGuardFromDb,
@@ -103,29 +104,52 @@ describe("Per-user hourly window (Checker MED-2)", () => {
   });
 });
 
-describe("Refunded-attempt caps (Checker MED-1)", () => {
-  test("user-attributable refunds are capped per user per day; other users unaffected", () => {
+describe("Refunded-attempt caps (Checker MED-1, MED-B, LOW-A)", () => {
+  test("abuse-shaped refunds are capped per free user per day; other users unaffected", () => {
     const u = "user-med1";
     const ip = "198.51.100.50";
-    for (let i = 0; i < limiters.userRefundDay.max; i++) {
-      expect(refundCapExceeded(u, ip)).toBe(false);
+    for (let i = 0; i < REFUND_CAPS.free; i++) {
+      expect(refundCapExceeded(u, ip, false)).toBe(false);
       recordRefundedAttempt(u, ip);
     }
-    expect(refundCapExceeded(u, ip)).toBe(true);
-    expect(refundCapExceeded("user-other", "198.51.100.51")).toBe(false);
+    expect(refundCapExceeded(u, ip, false)).toBe(true);
+    expect(refundCapExceeded("user-other", "198.51.100.51", false)).toBe(false);
   });
 
-  test("refunds are also capped per IP per day (many throwaway accounts, one IP)", () => {
+  test("a paying user has a much higher per-user cap and is never locked out at the free cap (Checker MED-B)", () => {
+    const u = "user-paid";
+    const ip = "198.51.100.54";
+    expect(REFUND_CAPS.paid).toBeGreaterThanOrEqual(REFUND_CAPS.free * 5);
+    for (let i = 0; i < REFUND_CAPS.free; i++) recordRefundedAttempt(u, ip);
+    expect(refundCapExceeded(u, ip, false)).toBe(true);
+    expect(refundCapExceeded(u, ip, true)).toBe(false);
+    for (let i = REFUND_CAPS.free; i < REFUND_CAPS.paid; i++) recordRefundedAttempt(u, ip);
+    expect(refundCapExceeded(u, ip, true)).toBe(true); // still bounded
+  });
+
+  test("the per-IP cap is advisory for paying users and higher than before (Checker LOW-A: CGNAT / Private Relay)", () => {
     const ip = "198.51.100.52";
-    for (let i = 0; i < limiters.ipRefundDay.max; i++) recordRefundedAttempt(`user-${i}`, ip);
-    expect(refundCapExceeded("user-fresh", ip)).toBe(true);
-    expect(refundCapExceeded("user-fresh", "198.51.100.53")).toBe(false);
+    expect(REFUND_CAPS.ip).toBeGreaterThanOrEqual(100);
+    for (let i = 0; i < REFUND_CAPS.ip; i++) recordRefundedAttempt(`user-${i}`, ip);
+    expect(refundCapExceeded("user-fresh", ip, false)).toBe(true);
+    expect(refundCapExceeded("user-fresh", "198.51.100.53", false)).toBe(false);
+    // Same carrier NAT egress, authenticated paying user: never blocked by the IP cap.
+    expect(refundCapExceeded("user-paid-on-nat", ip, true)).toBe(false);
   });
 
-  test("only failures the user controls count (content block, no image, 4xx); outages do not", () => {
+  test("only abuse-shaped failures count: content block and input-shaped 400s; no_image and service-side 400s do not (Checker MED-B)", () => {
     expect(isUserAttributableFailure(new GeminiError("blocked", "x", 422))).toBe(true);
-    expect(isUserAttributableFailure(new GeminiError("no_image", "x", 502))).toBe(true);
-    expect(isUserAttributableFailure(new GeminiError("upstream_error", "x", 400))).toBe(true);
+    // Text-only replies are model flakiness as often as user input.
+    expect(isUserAttributableFailure(new GeminiError("no_image", "No image in Gemini response (finishReason=STOP)", 502))).toBe(false);
+    // A 400 about the request body is on the caller …
+    expect(isUserAttributableFailure(new GeminiError("upstream_error", "Invalid image data", 400))).toBe(true);
+    expect(isUserAttributableFailure(new GeminiError("upstream_error", "Request contains an invalid argument.", 400))).toBe(true);
+    // … a 400 about our key / model / quota / config is not.
+    expect(isUserAttributableFailure(new GeminiError("upstream_error", "API key not valid. Please pass a valid API key.", 400))).toBe(false);
+    expect(isUserAttributableFailure(new GeminiError("upstream_error", "API_KEY_INVALID", 400))).toBe(false);
+    expect(isUserAttributableFailure(new GeminiError("upstream_error", "models/foo is not found for API version v1beta", 404))).toBe(false);
+    expect(isUserAttributableFailure(new GeminiError("upstream_error", "imageConfig.imageSize is not supported by this model", 400))).toBe(false);
+    expect(isUserAttributableFailure(new GeminiError("upstream_error", "User location is not supported for the API use.", 400))).toBe(false);
     expect(isUserAttributableFailure(new GeminiError("upstream_error", "x", 503))).toBe(false);
     expect(isUserAttributableFailure(new GeminiError("upstream_error", "x"))).toBe(false);
     expect(isUserAttributableFailure(new GeminiError("timeout", "x"))).toBe(false);

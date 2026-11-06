@@ -78,13 +78,17 @@ const envSchema = z.object({
    */
   TRUST_IP_HEADER: z.enum(["xff-first", "x-real-ip", "fastly-client-ip"]).catch("xff-first"),
   /**
-   * Refunded attempts the user caused (content block, no image, Google 4xx) per
-   * user / per IP per rolling 24 h before /api/stage answers 429. Stops a free
-   * account from farming free attempts (Checker MED-1). Outages and timeouts
-   * are not counted.
+   * Abuse-shaped refunded attempts (content block, input-shaped Google 400) per
+   * rolling 24 h before /api/stage answers 429 (Checker MED-1). `no_image`,
+   * outages, timeouts and key/model/quota 400s are never counted (Checker MED-B).
+   *   PER_USER       free plans
+   *   PER_PAID_USER  paid plans: much higher, they pay per credit anyway
+   *   PER_IP         free plans only; advisory (log) for paid users, since
+   *                  carrier NAT / iCloud Private Relay share one egress (LOW-A)
    */
   STAGE_MAX_REFUNDED_PER_USER_PER_DAY: z.string().regex(/^\d+$/).catch("10"),
-  STAGE_MAX_REFUNDED_PER_IP_PER_DAY: z.string().regex(/^\d+$/).catch("30"),
+  STAGE_MAX_REFUNDED_PER_PAID_USER_PER_DAY: z.string().regex(/^\d+$/).catch("100"),
+  STAGE_MAX_REFUNDED_PER_IP_PER_DAY: z.string().regex(/^\d+$/).catch("100"),
   /** Upload limits. Phone photos are 2–6 MB / ≤ 12 MP; anything bigger is not a room photo. */
   STAGE_MAX_IMAGE_MB: z.string().regex(/^\d+$/).catch("10"),
   STAGE_MAX_IMAGE_PIXELS: z.string().regex(/^\d+$/).catch("25000000"),
