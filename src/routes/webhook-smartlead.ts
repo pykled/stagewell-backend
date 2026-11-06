@@ -7,13 +7,18 @@
  * Always returns 200 once the request is accepted: Smartlead retries non-2xx
  * responses, and a Discord or DB hiccup must not turn into duplicate pings.
  *
- * Optional shared secret: when SMARTLEAD_WEBHOOK_SECRET is set, the webhook URL
- * configured in Smartlead must carry `?secret=<value>`; anything else gets 401.
+ * Shared secret: the webhook URL configured in Smartlead must carry
+ * `?secret=<SMARTLEAD_WEBHOOK_SECRET>`; anything else gets 401. In production
+ * the secret is REQUIRED (503 until it is set) — an open endpoint that writes
+ * to the database and pings Discord is a spam and injection vector.
+ * Comparison is constant-time.
  *
  * Discord delivery: DISCORD_WEBHOOK_URL (preferred) or DISCORD_BOT_TOKEN posting
  * to DISCORD_STAGEWELL_CHANNEL_ID. With neither set the reply is still logged.
  */
 import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { getSupabaseAdmin } from "../lib/supabase-admin";
 import { env } from "../env";
 
@@ -35,6 +40,13 @@ function str(v: unknown): string | null {
 
 function obj(v: unknown): Json {
   return v && typeof v === "object" && !Array.isArray(v) ? (v as Json) : {};
+}
+
+/** Constant-time compare of the `secret` query parameter against the configured value. */
+export function secretMatches(given: string | undefined | null, want: string): boolean {
+  if (!given || !want) return false;
+  const digest = (s: string) => createHash("sha256").update(s).digest();
+  return timingSafeEqual(digest(given), digest(want));
 }
 
 function htmlToText(html: string): string {
@@ -143,58 +155,84 @@ async function postToDiscord(content: string): Promise<void> {
     return;
   }
   if (!res.ok) {
-    console.error(`[Smartlead] Discord post failed: ${res.status} ${(await res.text()).slice(0, 200)}`);
+    // Status only: the body could echo our payload or the webhook URL.
+    console.error(`[Smartlead] Discord post failed: ${res.status}`);
   }
 }
 
-const smartleadRouter = new Hono();
+export interface SmartleadDeps {
+  getSecret: () => string | undefined;
+  isProduction: () => boolean;
+}
 
-smartleadRouter.post("/reply", async (c) => {
-  if (env.SMARTLEAD_WEBHOOK_SECRET && c.req.query("secret") !== env.SMARTLEAD_WEBHOOK_SECRET) {
-    return c.json({ ok: false, error: "unauthorized" }, 401);
-  }
+const defaultDeps: SmartleadDeps = {
+  getSecret: () => env.SMARTLEAD_WEBHOOK_SECRET,
+  isProduction: () => env.NODE_ENV === "production",
+};
 
-  let body: Json = {};
-  try {
-    body = obj(await c.req.json());
-  } catch {
-    console.warn("[Smartlead] reply webhook with non-JSON body");
-  }
+export function createSmartleadRouter(deps: SmartleadDeps = defaultDeps) {
+  const router = new Hono();
 
-  const eventType = str(body.event_type);
-  if (eventType && eventType !== "EMAIL_REPLY") {
-    return c.json({ ok: true, ignored: eventType });
-  }
+  // Smartlead payloads are a few KB; anything far larger is not Smartlead.
+  router.post("/reply", bodyLimit({ maxSize: 256 * 1024, onError: (c) => c.json({ ok: false, error: "payload_too_large" }, 413) }), async (c) => {
+    const want = deps.getSecret();
+    if (want) {
+      if (!secretMatches(c.req.query("secret"), want)) {
+        return c.json({ ok: false, error: "unauthorized" }, 401);
+      }
+    } else if (deps.isProduction()) {
+      console.error("[Smartlead] SMARTLEAD_WEBHOOK_SECRET is not set in production; rejecting webhook");
+      return c.json({ ok: false, error: "not_configured" }, 503);
+    } else {
+      console.warn("[Smartlead] SMARTLEAD_WEBHOOK_SECRET unset (dev); accepting unauthenticated webhook");
+    }
 
-  const reply = parseSmartleadReply(body);
-  if (!reply.senderEmail && !reply.replyBody) {
-    console.warn("[Smartlead] reply webhook with no sender or body; ignored");
-    return c.json({ ok: true, ignored: "empty" });
-  }
-  console.log(`[Smartlead] reply from ${reply.senderEmail ?? "?"} (${reply.campaignName ?? "no campaign"})`);
+    let body: Json = {};
+    try {
+      body = obj(await c.req.json());
+    } catch {
+      console.warn("[Smartlead] reply webhook with non-JSON body");
+    }
 
-  const admin = getSupabaseAdmin();
-  const logRow = admin
-    ? admin
-        .from("smartlead_replies")
-        .insert({
-          sender_name: reply.senderName,
-          sender_email: reply.senderEmail,
-          reply_body: reply.replyBody,
-          campaign_name: reply.campaignName,
-          payload: body,
-        })
-        .then(({ error }) => {
-          if (error) console.error(`[Smartlead] smartlead_replies insert failed: ${error.message}`);
-        })
-    : Promise.resolve(console.warn("[Smartlead] Supabase not configured; reply not logged"));
+    const eventType = str(body.event_type);
+    if (eventType && eventType !== "EMAIL_REPLY") {
+      return c.json({ ok: true, ignored: eventType.slice(0, 40) });
+    }
 
-  await Promise.allSettled([
-    logRow,
-    postToDiscord(discordMessage(reply)).catch((e) => console.error(`[Smartlead] Discord post threw: ${e}`)),
-  ]);
+    const reply = parseSmartleadReply(body);
+    if (!reply.senderEmail && !reply.replyBody) {
+      console.warn("[Smartlead] reply webhook with no sender or body; ignored");
+      return c.json({ ok: true, ignored: "empty" });
+    }
+    console.log(`[Smartlead] reply from ${reply.senderEmail ?? "?"} (${reply.campaignName ?? "no campaign"})`);
 
-  return c.json({ ok: true });
-});
+    const admin = getSupabaseAdmin();
+    const logRow = admin
+      ? admin
+          .from("smartlead_replies")
+          .insert({
+            sender_name: reply.senderName,
+            sender_email: reply.senderEmail,
+            reply_body: reply.replyBody,
+            campaign_name: reply.campaignName,
+            payload: body,
+          })
+          .then(({ error }) => {
+            if (error) console.error(`[Smartlead] smartlead_replies insert failed: ${error.message}`);
+          })
+      : Promise.resolve(console.warn("[Smartlead] Supabase not configured; reply not logged"));
+
+    await Promise.allSettled([
+      logRow,
+      postToDiscord(discordMessage(reply)).catch((e) => console.error(`[Smartlead] Discord post threw: ${e instanceof Error ? e.name : "error"}`)),
+    ]);
+
+    return c.json({ ok: true });
+  });
+
+  return router;
+}
+
+const smartleadRouter = createSmartleadRouter();
 
 export { smartleadRouter };

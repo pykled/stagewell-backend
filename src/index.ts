@@ -1,6 +1,7 @@
+// env must load first: it installs console redaction before anything can log.
+import { env } from "./env";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
-import "./env";
 import { revenuecatWebhookRouter } from "./routes/webhook-revenuecat";
 import { stageRouter } from "./routes/stage";
 import { pagesRouter } from "./routes/pages";
@@ -8,6 +9,7 @@ import { listingPageRouter } from "./routes/listing-page";
 import { renderDemoPage, serveDemoImage, serveDemoFont } from "./routes/demo-page";
 import { demoGoRouter, logDemoView } from "./routes/demo-events";
 import { smartleadRouter } from "./routes/webhook-smartlead";
+import { geminiGuard } from "./lib/gemini";
 import { logger } from "hono/logger";
 
 const app = new Hono();
@@ -35,11 +37,26 @@ app.use(
   })
 );
 
-// Logging
+// Logging (method + path + status; console is redaction-wrapped in env.ts)
 app.use("*", logger());
 
-// Health check endpoint
-app.get("/health", (c) => c.json({ status: "ok", build: "listing-page+smartlead+demo" }));
+// Unhandled errors: generic body, redacted log line, never a stack or env value in the response.
+app.onError((err, c) => {
+  console.error("[App] unhandled error:", err);
+  return c.json({ error: "server_error", message: "Unexpected error" }, 500);
+});
+
+// Health check endpoint. `staging` tells the daily health check whether the
+// Gemini guard has paused /api/stage without exposing counters or ceilings.
+app.get("/health", (c) => {
+  const g = geminiGuard.snapshot();
+  return c.json({
+    status: "ok",
+    build: "listing-page+smartlead+demo+sec-hardening",
+    staging: g.tripped ? "paused" : env.GEMINI_API_KEY ? "available" : "not_configured",
+    ...(g.tripped ? { staging_reason: g.tripped } : {}),
+  });
+});
 
 // Routes
 app.route("/api/webhooks/revenuecat", revenuecatWebhookRouter);
@@ -71,6 +88,6 @@ const port = Number(process.env.PORT) || 3000;
 export default {
   port,
   fetch: app.fetch,
-  // Staged photos arrive as multipart; allow generous bodies (Bun default is 128 MB).
-  maxRequestBodySize: 32 * 1024 * 1024,
+  // Staged photos arrive as multipart; the image cap is STAGE_MAX_IMAGE_MB (10) + form overhead.
+  maxRequestBodySize: 16 * 1024 * 1024,
 };

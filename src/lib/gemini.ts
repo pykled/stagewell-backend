@@ -3,8 +3,23 @@
  *
  * The API key lives only in the backend environment (GEMINI_API_KEY). The
  * mobile app never talks to Google directly.
+ *
+ * Hardening (sec/gemini-key-hardening):
+ *   - the key is sent ONLY in the `x-goog-api-key` header; `assertKeyNotInUrl`
+ *     refuses any request URL that carries a query string or the key itself,
+ *     so a key can never land in an access log, proxy log or error message;
+ *   - every HTTP attempt is metered by the spend guard (daily request / cost
+ *     ceilings, circuit breaker on consecutive 402/403/429);
+ *   - at most GEMINI_MAX_ATTEMPTS (default 2) attempts per request, never a
+ *     retry on 402/403 (billing / suspended key), so a dead key cannot be
+ *     hammered;
+ *   - error messages from Google are truncated and redacted before they reach
+ *     the caller or a log line.
  */
 import { env } from "../env";
+import { redact } from "./redact";
+import { GeminiGuard } from "./gemini-guard";
+import { postDiscordAlert } from "./alerts";
 
 export const ROOM_TYPES = [
   "living-room",
@@ -26,7 +41,13 @@ export const STYLES = [
 ] as const;
 export type RoomStyle = (typeof STYLES)[number];
 
-export type ImageSize = "1K" | "2K";
+/** The only output sizes this service will ever request. 4K is intentionally absent. */
+export const IMAGE_SIZES = ["1K", "2K"] as const;
+export type ImageSize = (typeof IMAGE_SIZES)[number];
+
+export function isImageSize(v: unknown): v is ImageSize {
+  return typeof v === "string" && (IMAGE_SIZES as readonly string[]).includes(v);
+}
 
 const ROOM_LABELS: Record<RoomType, string> = {
   "living-room": "Living Room",
@@ -133,8 +154,10 @@ The final image should look like an actual photograph of a beautifully staged ${
 
 export type GeminiErrorCode =
   | "not_configured"
+  | "paused"
   | "timeout"
   | "rate_limited"
+  | "billing"
   | "blocked"
   | "no_image"
   | "upstream_error";
@@ -144,7 +167,8 @@ export class GeminiError extends Error {
   status: number | undefined;
   retryable: boolean;
   constructor(code: GeminiErrorCode, message: string, status?: number, retryable = false) {
-    super(message);
+    // Google's error text can echo request details; keep it short and scrubbed.
+    super(redact(message).slice(0, 300));
     this.name = "GeminiError";
     this.code = code;
     this.status = status;
@@ -159,6 +183,8 @@ export interface GeminiImageResult {
   latencyMs: number;
   /** Whether the request was sent with imageConfig.imageSize. */
   sizeRequested: ImageSize;
+  /** HTTP attempts actually made. */
+  attempts: number;
 }
 
 interface GeminiResponse {
@@ -172,36 +198,104 @@ interface GeminiResponse {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+export const GEMINI_HOST = "https://generativelanguage.googleapis.com";
+
+/** Request URL for a model. Never carries a query string. */
+export function buildGeminiUrl(model: string): string {
+  const safeModel = model.replace(/[^A-Za-z0-9._-]/g, "");
+  return `${GEMINI_HOST}/v1beta/models/${safeModel}:generateContent`;
+}
+
+/**
+ * Refuse to call Google with anything but a clean URL. Throws when the URL has
+ * a query string (where `?key=` would live), a fragment, credentials, the key
+ * itself, or an unexpected host.
+ */
+export function assertKeyNotInUrl(url: string, apiKey: string): void {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    throw new GeminiError("not_configured", "Gemini URL is not a valid URL");
+  }
+  if (u.search !== "" || u.hash !== "" || u.username || u.password) {
+    throw new GeminiError("not_configured", "Refusing Gemini call: URL must not carry a query string, fragment or credentials; the key goes in x-goog-api-key only");
+  }
+  if (apiKey && url.includes(apiKey)) {
+    throw new GeminiError("not_configured", "Refusing Gemini call: API key found in the request URL");
+  }
+  if (u.origin !== GEMINI_HOST) {
+    throw new GeminiError("not_configured", "Refusing Gemini call: unexpected host");
+  }
+}
+
+const num = (v: string, fallback: number) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+};
+
+/** Process-wide spend guard shared by every /api/stage request. */
+export const geminiGuard = new GeminiGuard({
+  dailyRequestCeiling: num(env.GEMINI_DAILY_REQUEST_CEILING, 400),
+  dailyCostCeilingUsd: num(env.GEMINI_DAILY_COST_CEILING_USD, 25),
+  costUsd: { "1K": num(env.GEMINI_COST_USD_1K, 0.067), "2K": num(env.GEMINI_COST_USD_2K, 0.101) },
+  breakerThreshold: Math.max(1, num(env.GEMINI_BREAKER_THRESHOLD, 3)),
+  breakerCooldownMs: num(env.GEMINI_BREAKER_COOLDOWN_MS, 600_000),
+  breakerBillingCooldownMs: num(env.GEMINI_BREAKER_BILLING_COOLDOWN_MS, 21_600_000),
+  alert: postDiscordAlert,
+});
+
+export interface GeminiDeps {
+  fetch?: typeof fetch;
+  guard?: GeminiGuard;
+  apiKey?: string;
+  maxAttempts?: number;
+  sleep?: (ms: number) => Promise<unknown>;
+}
+
 /**
  * Call Gemini to stage one image.
  *
  * - Timeout per attempt (GEMINI_TIMEOUT_MS, default 90 s)
- * - One retry on 429 / 5xx / timeout
+ * - At most GEMINI_MAX_ATTEMPTS attempts (default 2); a retry only on 429 / 5xx /
+ *   timeout and only while the guard still allows it. 402/403 never retry.
  * - If the model rejects `imageConfig` (older model / preview change), retries once
- *   without it so a config drift never takes staging down.
+ *   without it (that retry still counts as an attempt).
  */
-export async function generateStagedImage(params: {
-  imageBase64: string;
-  mimeType: string;
-  prompt: string;
-  size: ImageSize;
-  /** Absolute epoch ms by which the whole call (all attempts) must finish. */
-  deadlineAt?: number;
-}): Promise<GeminiImageResult> {
-  const apiKey = env.GEMINI_API_KEY;
+export async function generateStagedImage(
+  params: {
+    imageBase64: string;
+    mimeType: string;
+    prompt: string;
+    size: ImageSize;
+    /** Absolute epoch ms by which the whole call (all attempts) must finish. */
+    deadlineAt?: number;
+  },
+  deps: GeminiDeps = {},
+): Promise<GeminiImageResult> {
+  const apiKey = deps.apiKey ?? env.GEMINI_API_KEY;
   if (!apiKey) {
     throw new GeminiError("not_configured", "GEMINI_API_KEY is not set");
   }
+  if (!isImageSize(params.size)) {
+    throw new GeminiError("not_configured", "Unsupported image size requested");
+  }
+  const guard = deps.guard ?? geminiGuard;
+  const doFetch = deps.fetch ?? fetch;
+  const doSleep = deps.sleep ?? sleep;
+  const maxAttempts = Math.min(3, Math.max(1, deps.maxAttempts ?? num(env.GEMINI_MAX_ATTEMPTS, 2)));
 
   const model = env.GEMINI_MODEL;
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+  const url = buildGeminiUrl(model);
+  assertKeyNotInUrl(url, apiKey);
+
   const perAttemptMs = Number(env.GEMINI_TIMEOUT_MS);
   const deadlineAt = params.deadlineAt ?? Date.now() + Number(env.STAGE_TOTAL_DEADLINE_MS);
   /** Minimum time worth starting another attempt with. */
   const MIN_ATTEMPT_MS = 15_000;
 
   const remaining = () => deadlineAt - Date.now();
-  const canRetry = (attempt: number) => attempt < 2 && remaining() > MIN_ATTEMPT_MS;
+  const canRetry = (attempt: number) => attempt + 1 < maxAttempts && remaining() > MIN_ATTEMPT_MS && guard.check().ok;
 
   const makeBody = (withImageConfig: boolean) =>
     JSON.stringify({
@@ -223,13 +317,21 @@ export async function generateStagedImage(params: {
 
   let withImageConfig = true;
   let lastError: GeminiError | null = null;
+  let attemptsMade = 0;
 
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const started = Date.now();
     const attemptMs = Math.min(perAttemptMs, remaining());
     if (attemptMs <= 0) {
       throw lastError ?? new GeminiError("timeout", "Staging deadline exceeded before Gemini could be called", undefined, false);
     }
+
+    // Spend guard: every HTTP attempt is metered; a tripped guard stops retries too.
+    const decision = guard.beginAttempt();
+    if (!decision.ok) {
+      throw lastError ?? new GeminiError("paused", `Gemini calls paused (${decision.reason})`, 503, false);
+    }
+    attemptsMade += 1;
 
     // The abort scope covers BOTH the headers and the body read: image
     // responses are multi-MB JSON and a stalled body is the realistic hang.
@@ -239,7 +341,7 @@ export async function generateStagedImage(params: {
     let data: GeminiResponse;
     let status: number;
     try {
-      const res = await fetch(url, {
+      const res = await doFetch(url, {
         method: "POST",
         headers: { "x-goog-api-key": apiKey, "Content-Type": "application/json" },
         body: makeBody(withImageConfig),
@@ -250,58 +352,64 @@ export async function generateStagedImage(params: {
         data = (await res.json()) as GeminiResponse;
       } catch (err) {
         if (controller.signal.aborted) throw err; // handled below as a timeout
+        guard.recordFailure(res.status);
         lastError = new GeminiError("upstream_error", `Gemini returned non-JSON (${res.status})`, res.status, res.status >= 500);
         if (lastError.retryable && canRetry(attempt)) {
-          await sleep(1500 * (attempt + 1));
+          await doSleep(1500 * (attempt + 1));
           continue;
         }
         throw lastError;
       }
     } catch (err) {
       if (err instanceof GeminiError) throw err;
+      guard.recordFailure(undefined);
       const aborted = controller.signal.aborted || (err instanceof Error && err.name === "AbortError");
       lastError = new GeminiError(
         aborted ? "timeout" : "upstream_error",
-        aborted ? `Gemini timed out after ${attemptMs} ms` : `Gemini request failed: ${String(err)}`,
+        aborted ? `Gemini timed out after ${attemptMs} ms` : `Gemini request failed: ${err instanceof Error ? err.name : "error"}`,
         undefined,
         true,
       );
       if (canRetry(attempt)) {
-        await sleep(1500 * (attempt + 1));
+        await doSleep(1500 * (attempt + 1));
         continue;
       }
       throw lastError;
     } finally {
       clearTimeout(timer);
     }
-    const res = { ok: status >= 200 && status < 300, status };
+    const ok = status >= 200 && status < 300;
 
-    if (!res.ok || data.error) {
-      const msg = data.error?.message ?? `HTTP ${res.status}`;
-      const status = data.error?.code ?? res.status;
+    if (!ok || data.error) {
+      const msg = data.error?.message ?? `HTTP ${status}`;
+      const errStatus = data.error?.code ?? status;
 
-      // Model rejected imageConfig → retry once without it.
-      if (withImageConfig && status === 400 && /image_?config|image_?size/i.test(msg)) {
-        console.warn(`[Gemini] imageConfig rejected by ${model}; retrying without it: ${msg}`);
+      // Model rejected imageConfig → retry once without it (still bounded by maxAttempts).
+      if (withImageConfig && errStatus === 400 && /image_?config|image_?size/i.test(msg)) {
+        console.warn(`[Gemini] imageConfig rejected by ${model}; retrying without it`);
         withImageConfig = false;
-        continue;
+        if (attempt + 1 < maxAttempts && guard.check().ok) continue;
       }
 
-      const retryable = status === 429 || status >= 500;
+      guard.recordFailure(errStatus);
+      const billing = errStatus === 402 || errStatus === 403;
+      const retryable = !billing && (errStatus === 429 || errStatus >= 500);
       lastError = new GeminiError(
-        status === 429 ? "rate_limited" : "upstream_error",
+        billing ? "billing" : errStatus === 429 ? "rate_limited" : "upstream_error",
         msg,
-        status,
+        errStatus,
         retryable,
       );
       if (retryable && canRetry(attempt)) {
-        await sleep(2000 * (attempt + 1));
+        await doSleep(2000 * (attempt + 1));
         continue;
       }
       throw lastError;
     }
 
     if (data.promptFeedback?.blockReason) {
+      // Content block is not a billing/breaker signal, but the call was made.
+      guard.recordFailure(undefined);
       throw new GeminiError("blocked", `Blocked by safety filter: ${data.promptFeedback.blockReason}`, 422);
     }
 
@@ -310,6 +418,7 @@ export async function generateStagedImage(params: {
     const imagePart = parts.find((p) => p.inlineData?.data);
 
     if (!imagePart?.inlineData) {
+      guard.recordFailure(undefined);
       const reason = candidate?.finishReason;
       if (reason && /SAFETY|PROHIBITED|BLOCK/i.test(reason)) {
         throw new GeminiError("blocked", `Generation blocked (${reason})`, 422);
@@ -317,12 +426,15 @@ export async function generateStagedImage(params: {
       throw new GeminiError("no_image", `No image in Gemini response (finishReason=${reason ?? "unknown"})`, 502);
     }
 
+    const sizeRequested: ImageSize = withImageConfig ? params.size : "1K";
+    guard.recordSuccess(sizeRequested);
     return {
       imageBase64: imagePart.inlineData.data,
       mimeType: imagePart.inlineData.mimeType || "image/png",
       model,
       latencyMs: Date.now() - started,
-      sizeRequested: withImageConfig ? params.size : "1K",
+      sizeRequested,
+      attempts: attemptsMade,
     };
   }
 
