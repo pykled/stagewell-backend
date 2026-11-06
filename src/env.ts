@@ -47,7 +47,10 @@ const envSchema = z.object({
   GEMINI_MAX_ATTEMPTS: z.string().regex(/^[1-3]$/).catch("2"),
 
   // Gemini spend guard (lib/gemini-guard.ts). Counters reset at 00:00 UTC.
+  /** Successful generations per day. Failed / refunded attempts do not count here (Checker MED-1). */
   GEMINI_DAILY_REQUEST_CEILING: z.string().regex(/^\d+$/).catch("400"),
+  /** Every HTTP attempt (success or failure) per day; the hard backstop above the request ceiling. */
+  GEMINI_DAILY_ATTEMPT_CEILING: z.string().regex(/^\d+$/).catch("1000"),
   GEMINI_DAILY_COST_CEILING_USD: z.string().regex(/^\d+(\.\d+)?$/).catch("25"),
   /** Published list price per generated image (Google Cloud pricing page, Oct 2026). */
   GEMINI_COST_USD_1K: z.string().regex(/^\d+(\.\d+)?$/).catch("0.067"),
@@ -66,6 +69,14 @@ const envSchema = z.object({
   STAGE_RATE_LIMIT_PER_IP_PER_HOUR: z.string().regex(/^\d+$/).catch("120"),
   /** Unauthenticated / rejected-token attempts per IP per minute before 429. */
   STAGE_UNAUTH_PER_IP_PER_MINUTE: z.string().regex(/^\d+$/).catch("30"),
+  /**
+   * Refunded attempts the user caused (content block, no image, Google 4xx) per
+   * user / per IP per rolling 24 h before /api/stage answers 429. Stops a free
+   * account from farming free attempts (Checker MED-1). Outages and timeouts
+   * are not counted.
+   */
+  STAGE_MAX_REFUNDED_PER_USER_PER_DAY: z.string().regex(/^\d+$/).catch("10"),
+  STAGE_MAX_REFUNDED_PER_IP_PER_DAY: z.string().regex(/^\d+$/).catch("30"),
   /** Upload limits. Phone photos are 2–6 MB / ≤ 12 MP; anything bigger is not a room photo. */
   STAGE_MAX_IMAGE_MB: z.string().regex(/^\d+$/).catch("10"),
   STAGE_MAX_IMAGE_PIXELS: z.string().regex(/^\d+$/).catch("25000000"),

@@ -91,7 +91,8 @@ describe("Gemini retry amplification", () => {
     const r = await generateStagedImage({ imageBase64: IMG, mimeType: "image/jpeg", prompt: "p", size: "1K" }, { fetch, guard: g, apiKey: FAKE_KEY, sleep: noSleep });
     expect(r.attempts).toBe(2);
     expect(calls).toHaveLength(2);
-    expect(g.snapshot().requests).toBe(2);
+    expect(g.snapshot().attempts).toBe(2);
+    expect(g.snapshot().requests).toBe(1); // one success; the failed attempt does not count
     expect(g.snapshot().consecutiveFailures).toBe(0);
   });
 
@@ -119,9 +120,9 @@ describe("Gemini retry amplification", () => {
     expect(calls).toHaveLength(0);
   });
 
-  test("a retry is skipped when the daily ceiling is reached mid-request", async () => {
+  test("a retry is skipped when the daily attempt ceiling is reached mid-request", async () => {
     const { fetch, calls } = fakeFetch([{ status: 429, body: { error: { code: 429, message: "quota" } } }, { status: 200, body: okBody }]);
-    const { g } = guard({ dailyRequestCeiling: 1 });
+    const { g } = guard({ dailyAttemptCeiling: 1 });
     await expect(generateStagedImage({ imageBase64: IMG, mimeType: "image/jpeg", prompt: "p", size: "1K" }, { fetch, guard: g, apiKey: FAKE_KEY, sleep: noSleep })).rejects.toMatchObject({ code: "rate_limited" });
     expect(calls).toHaveLength(1);
   });

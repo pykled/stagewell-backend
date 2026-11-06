@@ -19,9 +19,9 @@ function make(over: Partial<ConstructorParameters<typeof GeminiGuard>[0]> = {}, 
 }
 
 describe("GeminiGuard daily ceilings", () => {
-  test("request ceiling trips after N attempts and alerts once", () => {
-    const { guard, alerts } = make();
-    for (let i = 0; i < 5; i++) expect(guard.beginAttempt().ok).toBe(true);
+  test("request ceiling trips after N successes and alerts once", () => {
+    const { guard, alerts } = make({ dailyCostCeilingUsd: 100 });
+    for (let i = 0; i < 5; i++) { expect(guard.beginAttempt().ok).toBe(true); guard.recordSuccess("1K"); }
     const d = guard.beginAttempt();
     expect(d.ok).toBe(false);
     if (!d.ok) expect(d.reason).toBe("daily_requests");
@@ -44,8 +44,8 @@ describe("GeminiGuard daily ceilings", () => {
   });
 
   test("counters reset at the UTC day boundary; retryAfter points at midnight", () => {
-    const { guard, advance, time } = make();
-    for (let i = 0; i < 5; i++) guard.beginAttempt();
+    const { guard, advance, time } = make({ dailyCostCeilingUsd: 100 });
+    for (let i = 0; i < 5; i++) { guard.beginAttempt(); guard.recordSuccess("1K"); }
     const d = guard.check();
     expect(d.ok).toBe(false);
     if (!d.ok) expect(d.retryAfterS).toBe(12 * 3600);
@@ -64,6 +64,48 @@ describe("GeminiGuard daily ceilings", () => {
     expect(guard.snapshot().requests).toBe(7);
     expect(guard.needsSeed("2026-11-06")).toBe(false);
     expect(guard.needsSeed(null)).toBe(true);
+  });
+});
+
+describe("GeminiGuard attempt vs success accounting (Checker MED-1)", () => {
+  test("refunded / failed attempts never count toward the daily request ceiling", () => {
+    // Checker MED-1 scenario: one free account replays a safety-blocked photo
+    // 30×/h. With a 400 ceiling that used to pause staging for everyone in ~13 h.
+    const { guard } = make({ dailyRequestCeiling: 400, dailyAttemptCeiling: 100_000 });
+    for (let i = 0; i < 400; i++) {
+      const d = guard.beginAttempt();
+      expect(d.ok).toBe(true);
+      guard.recordFailure(undefined); // content block / no_image / network
+    }
+    expect(guard.check().ok).toBe(true);
+    expect(guard.snapshot().requests).toBe(0);
+    expect(guard.snapshot().attempts).toBe(400);
+  });
+
+  test("only successful generations count toward the request ceiling", () => {
+    const { guard, alerts } = make({ dailyRequestCeiling: 3, dailyAttemptCeiling: 100 });
+    for (let i = 0; i < 3; i++) { guard.beginAttempt(); guard.recordSuccess("1K"); }
+    const d = guard.check();
+    expect(d.ok).toBe(false);
+    if (!d.ok) expect(d.reason).toBe("daily_requests");
+    expect(alerts.filter((a) => a.includes("daily_requests")).length).toBe(1);
+  });
+
+  test("a separate, higher attempt ceiling still bounds every HTTP attempt", () => {
+    const { guard, alerts } = make({ dailyRequestCeiling: 400, dailyAttemptCeiling: 8 });
+    for (let i = 0; i < 8; i++) { expect(guard.beginAttempt().ok).toBe(true); guard.recordFailure(undefined); }
+    const d = guard.beginAttempt();
+    expect(d.ok).toBe(false);
+    if (!d.ok) expect(d.reason).toBe("daily_attempts");
+    expect(alerts.filter((a) => a.includes("daily_attempts")).length).toBe(1);
+  });
+
+  test("attempt ceiling defaults to 3× the request ceiling and seeds separately", () => {
+    const { guard } = make({ dailyRequestCeiling: 10 });
+    expect(guard.snapshot().ceilings.attempts).toBe(30);
+    guard.seed({ requests: 4, attempts: 9, costUsd: 0.1 });
+    expect(guard.snapshot().requests).toBe(4);
+    expect(guard.snapshot().attempts).toBe(9);
   });
 });
 
@@ -126,7 +168,7 @@ describe("GeminiGuard circuit breaker", () => {
   test("alert text never contains anything but counts", () => {
     const { guard, alerts } = make();
     guard.trip();
-    expect(alerts[0]).toMatch(/requests=\d+\/\d+/);
+    expect(alerts[0]).toMatch(/successes=\d+\/\d+ attempts=\d+\/\d+/);
     expect(alerts[0]).not.toMatch(/AIza|AQ\./);
   });
 });

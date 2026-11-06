@@ -34,7 +34,8 @@
  *   2. Gemini spend guard (daily request / cost ceilings, circuit breaker) → 503
  *   3. Supabase JWT verification
  *   4. body size, sniffed type, pixel dimensions
- *   5. per-user hourly window and per-user concurrency
+ *   5. per-user hourly window, per-user concurrency, per-user / per-IP daily
+ *      cap on refunded attempts the caller caused (content block, no image, 4xx)
  *   6. credit consume (idempotent on request_id) — see idempotency notes below
  *
  * Idempotency model (request_id is the client's key for one intent):
@@ -133,6 +134,9 @@ export const limiters = {
   ipUnauth: new SlidingWindowLimiter(num(env.STAGE_UNAUTH_PER_IP_PER_MINUTE, 30), MINUTE),
   userHour: new SlidingWindowLimiter(num(env.STAGE_RATE_LIMIT_PER_HOUR, 30), HOUR),
   userInflight: new InflightLimiter(num(env.STAGE_MAX_INFLIGHT_PER_USER, 2)),
+  /** Refunded attempts the user caused, per user / per IP, rolling 24 h (Checker MED-1). */
+  userRefundDay: new SlidingWindowLimiter(num(env.STAGE_MAX_REFUNDED_PER_USER_PER_DAY, 10), 24 * HOUR),
+  ipRefundDay: new SlidingWindowLimiter(num(env.STAGE_MAX_REFUNDED_PER_IP_PER_DAY, 30), 24 * HOUR),
 };
 
 // Periodic sweep so the maps do not grow forever.
@@ -141,7 +145,31 @@ setInterval(() => {
   limiters.ipHour.sweep();
   limiters.ipUnauth.sweep();
   limiters.userHour.sweep();
+  limiters.userRefundDay.sweep();
+  limiters.ipRefundDay.sweep();
 }, 10 * MINUTE).unref?.();
+
+/**
+ * A refunded failure counts against the per-user / per-IP daily caps only when
+ * the caller controls it: a content block, an empty response, or a Google 4xx
+ * (bad image data). Timeouts, 5xx, network errors, 429s, billing and pauses are
+ * service-side and must not lock a user out during an outage.
+ */
+export function isUserAttributableFailure(err: GeminiError): boolean {
+  if (err.code === "blocked" || err.code === "no_image") return true;
+  if (err.code === "upstream_error") return err.status !== undefined && err.status >= 400 && err.status < 500;
+  return false;
+}
+
+/** True when either daily refund cap is already full; the request must not reach Gemini. */
+export function refundCapExceeded(userId: string, ip: string): boolean {
+  return limiters.userRefundDay.count(userId) >= limiters.userRefundDay.max || limiters.ipRefundDay.count(ip) >= limiters.ipRefundDay.max;
+}
+
+export function recordRefundedAttempt(userId: string, ip: string): void {
+  limiters.userRefundDay.take(userId);
+  limiters.ipRefundDay.take(ip);
+}
 
 /** IPs never go to logs in clear; a stable 8-hex fingerprint is enough to correlate. */
 const ipTag = (ip: string) => `ip=${fingerprint(ip)}`;
@@ -186,14 +214,18 @@ async function seedGuardFromDb(admin: Admin): Promise<void> {
       return;
     }
     let requests = 0;
+    let attempts = 0;
     let costUsd = 0;
     for (const r of (data ?? []) as Array<{ status: string | null; output_size: string | null }>) {
-      requests += 1;
-      if (r.status === "succeeded") costUsd += geminiGuard.costFor(r.output_size === "2K" ? "2K" : "1K");
+      attempts += 1;
+      if (r.status === "succeeded") {
+        requests += 1;
+        costUsd += geminiGuard.costFor(r.output_size === "2K" ? "2K" : "1K");
+      }
     }
-    geminiGuard.seed({ requests, costUsd });
+    geminiGuard.seed({ requests, attempts, costUsd });
     seededDay = day;
-    console.log(`[Stage] guard seeded day=${day} requests=${requests} est_cost_usd=${costUsd.toFixed(2)}`);
+    console.log(`[Stage] guard seeded day=${day} successes=${requests} attempts=${attempts} est_cost_usd=${costUsd.toFixed(2)}`);
   })().finally(() => {
     seeding = null;
   });
@@ -386,6 +418,12 @@ stageRouter.post("/", async (c) => {
     c.header("Retry-After", "600");
     return c.json({ error: "rate_limited", message: "Hourly staging limit reached" }, 429);
   }
+  if (refundCapExceeded(user.id, ip)) {
+    limiters.userInflight.release(user.id);
+    console.warn(`[Stage] rate limited user=${user.id} ${ipTag(ip)} reason=refund_cap`);
+    c.header("Retry-After", "3600");
+    return c.json({ error: "rate_limited", message: "Too many photos could not be staged today. Please try again later." }, 429);
+  }
 
   const startedAt = Date.now();
   const deadlineAt = startedAt + Number(env.STAGE_TOTAL_DEADLINE_MS);
@@ -545,6 +583,7 @@ stageRouter.post("/", async (c) => {
       console.error(`[Stage] generation failed user=${user.id} req=${requestId} code=${gerr.code} status=${gerr.status ?? "-"} msg=${gerr.message}`);
 
       const balance = await refundIfNeeded();
+      if (isUserAttributableFailure(gerr)) recordRefundedAttempt(user.id, ip);
 
       if (generationId) {
         await admin

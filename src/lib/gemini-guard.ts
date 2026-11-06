@@ -5,9 +5,17 @@
  * Nothing in the backend could stop spend by itself. This module makes the
  * process refuse to call Gemini once any of these trips:
  *
- *   - daily request ceiling   (GEMINI_DAILY_REQUEST_CEILING, counts every HTTP attempt)
+ *   - daily request ceiling   (GEMINI_DAILY_REQUEST_CEILING, counts SUCCESSFUL generations)
+ *   - daily attempt ceiling   (GEMINI_DAILY_ATTEMPT_CEILING, counts every HTTP attempt; higher)
  *   - daily cost ceiling      (GEMINI_DAILY_COST_CEILING_USD, estimated from successes)
  *   - circuit breaker         (GEMINI_BREAKER_THRESHOLD consecutive 402/403/429)
+ *
+ * Why two request-style ceilings (Checker MED-1, 2026-11-06): when every
+ * attempt counted toward the one 400/day ceiling, a single free account could
+ * replay a safety-blocked photo (refunded, so it costs nothing) until staging
+ * was paused for every paying user. Failed attempts now only move the much
+ * higher attempt ceiling, and the route additionally caps refunded attempts per
+ * user and per IP per day (routes/stage.ts).
  *
  * State is in-memory (single Railway instance) and seeded from the
  * `generations` table on the first request of each UTC day so a restart cannot
@@ -22,10 +30,13 @@
  */
 import type { ImageSize } from "./gemini";
 
-export type GuardReason = "daily_requests" | "daily_cost" | "breaker_open" | "manual";
+export type GuardReason = "daily_requests" | "daily_attempts" | "daily_cost" | "breaker_open" | "manual";
 
 export interface GuardOptions {
+  /** Max successful generations per UTC day. */
   dailyRequestCeiling: number;
+  /** Max HTTP attempts (successes + failures) per UTC day. Defaults to 3 × dailyRequestCeiling. */
+  dailyAttemptCeiling?: number;
   dailyCostCeilingUsd: number;
   costUsd: Record<ImageSize, number>;
   breakerThreshold: number;
@@ -38,12 +49,15 @@ export interface GuardOptions {
 
 export interface GuardSnapshot {
   day: string;
+  /** Successful generations today. */
   requests: number;
+  /** HTTP attempts today (successes + failures). */
+  attempts: number;
   estimatedCostUsd: number;
   consecutiveFailures: number;
   breakerOpenUntil: number | null;
   tripped: GuardReason | null;
-  ceilings: { requests: number; costUsd: number };
+  ceilings: { requests: number; attempts: number; costUsd: number };
 }
 
 export type GuardDecision = { ok: true; halfOpen: boolean } | { ok: false; reason: GuardReason; retryAfterS: number | null };
@@ -58,7 +72,9 @@ export function utcDay(ms: number): string {
 export class GeminiGuard {
   private day: string;
   private requests = 0;
+  private attempts = 0;
   private costUsd = 0;
+  private readonly attemptCeiling: number;
   private consecutive = 0;
   private openUntil: number | null = null;
   private halfOpenInFlight = false;
@@ -70,13 +86,15 @@ export class GeminiGuard {
   constructor(public readonly opts: GuardOptions) {
     this.now = opts.now ?? Date.now;
     this.alertSink = opts.alert ?? (() => undefined);
+    this.attemptCeiling = opts.dailyAttemptCeiling ?? opts.dailyRequestCeiling * 3;
     this.day = utcDay(this.now());
   }
 
   /** Called by the route on the first request of a day with counts from `generations`. */
-  seed(counts: { requests: number; costUsd: number }): void {
+  seed(counts: { requests: number; attempts?: number; costUsd: number }): void {
     this.rollover();
     this.requests = Math.max(this.requests, counts.requests);
+    this.attempts = Math.max(this.attempts, counts.attempts ?? counts.requests);
     this.costUsd = Math.max(this.costUsd, counts.costUsd);
   }
 
@@ -96,6 +114,7 @@ export class GeminiGuard {
     if (d !== this.day) {
       this.day = d;
       this.requests = 0;
+      this.attempts = 0;
       this.costUsd = 0;
       this.alerted.clear();
       // The breaker and the consecutive-failure count deliberately survive the day change.
@@ -111,6 +130,7 @@ export class GeminiGuard {
     this.rollover();
     if (this.manual) return { ok: false, reason: "manual", retryAfterS: null };
     if (this.requests >= this.opts.dailyRequestCeiling) return { ok: false, reason: "daily_requests", retryAfterS: this.secondsToNextDay() };
+    if (this.attempts >= this.attemptCeiling) return { ok: false, reason: "daily_attempts", retryAfterS: this.secondsToNextDay() };
     if (this.costUsd >= this.opts.dailyCostCeilingUsd) return { ok: false, reason: "daily_cost", retryAfterS: this.secondsToNextDay() };
     if (this.openUntil !== null) {
       const t = this.now();
@@ -130,16 +150,19 @@ export class GeminiGuard {
       return d;
     }
     if (d.halfOpen) this.halfOpenInFlight = true;
-    this.requests += 1;
-    if (this.requests >= this.opts.dailyRequestCeiling) this.notify("daily_requests");
+    this.attempts += 1;
+    if (this.attempts >= this.attemptCeiling) this.notify("daily_attempts");
     return d;
   }
 
+  /** Record a successful generation: the only thing that moves the request and cost ceilings. */
   recordSuccess(size: ImageSize): void {
     this.rollover();
     this.consecutive = 0;
     this.openUntil = null;
     this.halfOpenInFlight = false;
+    this.requests += 1;
+    if (this.requests >= this.opts.dailyRequestCeiling) this.notify("daily_requests");
     this.costUsd += this.costFor(size);
     if (this.costUsd >= this.opts.dailyCostCeilingUsd) this.notify("daily_cost");
   }
@@ -181,11 +204,12 @@ export class GeminiGuard {
     return {
       day: this.day,
       requests: this.requests,
+      attempts: this.attempts,
       estimatedCostUsd: Number(this.costUsd.toFixed(4)),
       consecutiveFailures: this.consecutive,
       breakerOpenUntil: this.openUntil,
       tripped: d.ok ? null : d.reason,
-      ceilings: { requests: this.opts.dailyRequestCeiling, costUsd: this.opts.dailyCostCeilingUsd },
+      ceilings: { requests: this.opts.dailyRequestCeiling, attempts: this.attemptCeiling, costUsd: this.opts.dailyCostCeilingUsd },
     };
   }
 
@@ -202,10 +226,10 @@ export class GeminiGuard {
     const s = this.snapshot();
     const text =
       `🛑 Stagewell Gemini guard tripped: **${reason}** ${extra}`.trim() +
-      `\nday=${s.day} requests=${s.requests}/${s.ceilings.requests} est_cost=$${s.estimatedCostUsd.toFixed(2)}/$${s.ceilings.costUsd}` +
+      `\nday=${s.day} successes=${s.requests}/${s.ceilings.requests} attempts=${s.attempts}/${s.ceilings.attempts} est_cost=$${s.estimatedCostUsd.toFixed(2)}/$${s.ceilings.costUsd}` +
       `\n/api/stage now returns 503 until ${reason === "breaker_open" ? "the cooldown ends" : reason === "manual" ? "reset" : "00:00 UTC"}.` +
       ` Check Google Cloud billing before raising any ceiling.`;
-    console.error(`[GeminiGuard] tripped reason=${reason} ${extra} requests=${s.requests} est_cost_usd=${s.estimatedCostUsd.toFixed(2)}`);
+    console.error(`[GeminiGuard] tripped reason=${reason} ${extra} successes=${s.requests} attempts=${s.attempts} est_cost_usd=${s.estimatedCostUsd.toFixed(2)}`);
     try {
       void Promise.resolve(this.alertSink(text)).catch(() => undefined);
     } catch {

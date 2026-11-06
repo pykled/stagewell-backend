@@ -8,8 +8,8 @@
  *   - the key is sent ONLY in the `x-goog-api-key` header; `assertKeyNotInUrl`
  *     refuses any request URL that carries a query string or the key itself,
  *     so a key can never land in an access log, proxy log or error message;
- *   - every HTTP attempt is metered by the spend guard (daily request / cost
- *     ceilings, circuit breaker on consecutive 402/403/429);
+ *   - every HTTP attempt is metered by the spend guard (daily attempt ceiling,
+ *     daily success / cost ceilings, circuit breaker on consecutive 402/403/429);
  *   - at most GEMINI_MAX_ATTEMPTS (default 2) attempts per request, never a
  *     retry on 402/403 (billing / suspended key), so a dead key cannot be
  *     hammered;
@@ -237,6 +237,7 @@ const num = (v: string, fallback: number) => {
 /** Process-wide spend guard shared by every /api/stage request. */
 export const geminiGuard = new GeminiGuard({
   dailyRequestCeiling: num(env.GEMINI_DAILY_REQUEST_CEILING, 400),
+  dailyAttemptCeiling: num(env.GEMINI_DAILY_ATTEMPT_CEILING, 1000),
   dailyCostCeilingUsd: num(env.GEMINI_DAILY_COST_CEILING_USD, 25),
   costUsd: { "1K": num(env.GEMINI_COST_USD_1K, 0.067), "2K": num(env.GEMINI_COST_USD_2K, 0.101) },
   breakerThreshold: Math.max(1, num(env.GEMINI_BREAKER_THRESHOLD, 3)),

@@ -4,8 +4,8 @@
  */
 import { describe, expect, test, afterEach } from "bun:test";
 import { Hono } from "hono";
-import { stageRouter, limiters } from "./routes/stage";
-import { geminiGuard } from "./lib/gemini";
+import { stageRouter, limiters, isUserAttributableFailure, refundCapExceeded, recordRefundedAttempt } from "./routes/stage";
+import { geminiGuard, GeminiError } from "./lib/gemini";
 import { secretMatches, createSmartleadRouter } from "./routes/webhook-smartlead";
 
 const app = new Hono().route("/api/stage", stageRouter);
@@ -50,6 +50,38 @@ describe("POST /api/stage gates", () => {
   test("GET /api/stage health stub still answers", async () => {
     const res = await app.request("/api/stage");
     expect(res.status).toBe(200);
+  });
+});
+
+describe("Refunded-attempt caps (Checker MED-1)", () => {
+  test("user-attributable refunds are capped per user per day; other users unaffected", () => {
+    const u = "user-med1";
+    const ip = "198.51.100.50";
+    for (let i = 0; i < limiters.userRefundDay.max; i++) {
+      expect(refundCapExceeded(u, ip)).toBe(false);
+      recordRefundedAttempt(u, ip);
+    }
+    expect(refundCapExceeded(u, ip)).toBe(true);
+    expect(refundCapExceeded("user-other", "198.51.100.51")).toBe(false);
+  });
+
+  test("refunds are also capped per IP per day (many throwaway accounts, one IP)", () => {
+    const ip = "198.51.100.52";
+    for (let i = 0; i < limiters.ipRefundDay.max; i++) recordRefundedAttempt(`user-${i}`, ip);
+    expect(refundCapExceeded("user-fresh", ip)).toBe(true);
+    expect(refundCapExceeded("user-fresh", "198.51.100.53")).toBe(false);
+  });
+
+  test("only failures the user controls count (content block, no image, 4xx); outages do not", () => {
+    expect(isUserAttributableFailure(new GeminiError("blocked", "x", 422))).toBe(true);
+    expect(isUserAttributableFailure(new GeminiError("no_image", "x", 502))).toBe(true);
+    expect(isUserAttributableFailure(new GeminiError("upstream_error", "x", 400))).toBe(true);
+    expect(isUserAttributableFailure(new GeminiError("upstream_error", "x", 503))).toBe(false);
+    expect(isUserAttributableFailure(new GeminiError("upstream_error", "x"))).toBe(false);
+    expect(isUserAttributableFailure(new GeminiError("timeout", "x"))).toBe(false);
+    expect(isUserAttributableFailure(new GeminiError("rate_limited", "x", 429))).toBe(false);
+    expect(isUserAttributableFailure(new GeminiError("billing", "x", 403))).toBe(false);
+    expect(isUserAttributableFailure(new GeminiError("paused", "x", 503))).toBe(false);
   });
 });
 
