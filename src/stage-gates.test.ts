@@ -44,7 +44,10 @@ describe("POST /api/stage gates", () => {
     const res = await post("198.51.100.4", "x".repeat(40));
     expect(res.status).toBe(503);
     const body = await res.json();
-    expect(body).toMatchObject({ error: "staging_paused", reason: "manual" });
+    expect(body).toMatchObject({ error: "staging_paused" });
+    // The reason stays in logs / Discord only (Checker LOW-3): the body must not reveal which control tripped.
+    expect(body).not.toHaveProperty("reason");
+    expect(JSON.stringify(body)).not.toMatch(/manual|daily_|breaker/);
   });
 
   test("GET /api/stage health stub still answers", async () => {

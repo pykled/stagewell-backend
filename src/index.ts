@@ -47,14 +47,16 @@ app.onError((err, c) => {
 });
 
 // Health check endpoint. `staging` tells the daily health check whether the
-// Gemini guard has paused /api/stage without exposing counters or ceilings.
+// Gemini guard has paused /api/stage. The reason, counters and ceilings are
+// deliberately absent: /health is public and the reason would tell an attacker
+// whether their ceiling/breaker attack worked (Checker LOW-3). The reason is in
+// the guard log line and the Discord alert.
 app.get("/health", (c) => {
   const g = geminiGuard.snapshot();
   return c.json({
     status: "ok",
     build: "listing-page+smartlead+demo+sec-hardening",
     staging: g.tripped ? "paused" : env.GEMINI_API_KEY ? "available" : "not_configured",
-    ...(g.tripped ? { staging_reason: g.tripped } : {}),
   });
 });
 

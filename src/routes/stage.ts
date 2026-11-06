@@ -311,10 +311,10 @@ stageRouter.post("/", async (c) => {
   const guardDecision = geminiGuard.check();
   if (!guardDecision.ok) {
     if (guardDecision.retryAfterS) c.header("Retry-After", String(guardDecision.retryAfterS));
-    return c.json(
-      { error: "staging_paused", message: "Staging is temporarily paused. Please try again later.", reason: guardDecision.reason },
-      503,
-    );
+    // The reason goes to the log only (Checker LOW-3): this runs before token
+    // verification, so anyone could otherwise read which control tripped.
+    console.warn(`[Stage] paused reason=${guardDecision.reason} ${ipTag(ip)}`);
+    return c.json({ error: "staging_paused", message: "Staging is temporarily paused. Please try again later." }, 503);
   }
 
   const admin = getSupabaseAdmin();
