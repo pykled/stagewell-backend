@@ -7,8 +7,9 @@
  * Always returns 200 once the request is accepted: Smartlead retries non-2xx
  * responses, and a Discord or DB hiccup must not turn into duplicate pings.
  *
- * Shared secret: the webhook URL configured in Smartlead must carry
- * `?secret=<SMARTLEAD_WEBHOOK_SECRET>`; anything else gets 401. In production
+ * Shared secret: the request must carry SMARTLEAD_WEBHOOK_SECRET either in an
+ * `x-smartlead-secret` header (preferred: stays out of HTTP access logs) or as
+ * `?secret=<value>` on the webhook URL; anything else gets 401. In production
  * the secret is REQUIRED (503 until it is set) — an open endpoint that writes
  * to the database and pings Discord is a spam and injection vector.
  * Comparison is constant-time.
@@ -177,7 +178,11 @@ export function createSmartleadRouter(deps: SmartleadDeps = defaultDeps) {
   router.post("/reply", bodyLimit({ maxSize: 256 * 1024, onError: (c) => c.json({ ok: false, error: "payload_too_large" }, 413) }), async (c) => {
     const want = deps.getSecret();
     if (want) {
-      if (!secretMatches(c.req.query("secret"), want)) {
+      // Header preferred: a `?secret=` query string lands in Railway's HTTP
+      // access logs, a header does not. The query form stays supported because
+      // Smartlead's webhook UI only takes a URL.
+      const given = c.req.header("x-smartlead-secret") ?? c.req.query("secret");
+      if (!secretMatches(given, want)) {
         return c.json({ ok: false, error: "unauthorized" }, 401);
       }
     } else if (deps.isProduction()) {
