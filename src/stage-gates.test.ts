@@ -10,6 +10,7 @@ import {
   isUserAttributableFailure,
   refundCapExceeded,
   recordRefundedAttempt,
+  releaseReplaySlot,
   REFUND_CAPS,
   PRE_AUTH_RETRY_AFTER_S,
   seedCountsFromRows,
@@ -156,6 +157,23 @@ describe("Refunded-attempt caps (Checker MED-1, MED-B, LOW-A)", () => {
     expect(isUserAttributableFailure(new GeminiError("rate_limited", "x", 429))).toBe(false);
     expect(isUserAttributableFailure(new GeminiError("billing", "x", 403))).toBe(false);
     expect(isUserAttributableFailure(new GeminiError("paused", "x", 503))).toBe(false);
+  });
+});
+
+describe("Replays and the hourly cap (Checker LOW-C)", () => {
+  test("a replayed request_id gives the hourly slot back only up to the replay limit; beyond it replays eat the hourly budget", () => {
+    const u = "user-replay";
+    const replayMax = limiters.userReplayHour.max;
+    expect(replayMax).toBeGreaterThan(0);
+    for (let i = 0; i < replayMax; i++) {
+      expect(limiters.userHour.take(u)).toBe(true);
+      releaseReplaySlot(u);
+      expect(limiters.userHour.count(u)).toBe(0);
+    }
+    // Replay limit reached: the slot is no longer returned, so the 60/h cap bounds further replays.
+    expect(limiters.userHour.take(u)).toBe(true);
+    releaseReplaySlot(u);
+    expect(limiters.userHour.count(u)).toBe(1);
   });
 });
 

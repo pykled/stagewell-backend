@@ -66,6 +66,8 @@ const envSchema = z.object({
   /** Per-user generations per hour. 60 = the pre-hardening default; replays and 409s are not counted (Checker MED-2). */
   STAGE_RATE_LIMIT_PER_HOUR: z.string().regex(/^\d+$/).catch("60"),
   STAGE_MAX_INFLIGHT_PER_USER: z.string().regex(/^\d+$/).catch("2"),
+  /** Replayed request_ids per user per hour that get their hourly slot back; beyond this replays count like generations (Checker LOW-C). */
+  STAGE_REPLAY_LIMIT_PER_HOUR: z.string().regex(/^\d+$/).catch("120"),
   STAGE_RATE_LIMIT_PER_IP_PER_MINUTE: z.string().regex(/^\d+$/).catch("20"),
   STAGE_RATE_LIMIT_PER_IP_PER_HOUR: z.string().regex(/^\d+$/).catch("120"),
   /** Unauthenticated / rejected-token attempts per IP per minute before 429. */

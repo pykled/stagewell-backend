@@ -135,6 +135,8 @@ export const limiters = {
   ipHour: new SlidingWindowLimiter(num(env.STAGE_RATE_LIMIT_PER_IP_PER_HOUR, 120), HOUR),
   ipUnauth: new SlidingWindowLimiter(num(env.STAGE_UNAUTH_PER_IP_PER_MINUTE, 30), MINUTE),
   userHour: new SlidingWindowLimiter(num(env.STAGE_RATE_LIMIT_PER_HOUR, 60), HOUR),
+  /** Replays that get their hourly slot back, per user per hour (Checker LOW-C). */
+  userReplayHour: new SlidingWindowLimiter(num(env.STAGE_REPLAY_LIMIT_PER_HOUR, 120), HOUR),
   userInflight: new InflightLimiter(num(env.STAGE_MAX_INFLIGHT_PER_USER, 2)),
   /**
    * Abuse-shaped refunded attempts per user / per IP, rolling 24 h (Checker
@@ -161,6 +163,7 @@ setInterval(() => {
   limiters.ipHour.sweep();
   limiters.ipUnauth.sweep();
   limiters.userHour.sweep();
+  limiters.userReplayHour.sweep();
   limiters.userRefundDay.sweep();
   limiters.ipRefundDay.sweep();
 }, 10 * MINUTE).unref?.();
@@ -197,6 +200,16 @@ export function refundCapExceeded(userId: string, ip: string, paid: boolean): bo
   const userCount = limiters.userRefundDay.count(userId);
   if (paid) return userCount >= REFUND_CAPS.paid;
   return userCount >= REFUND_CAPS.free || limiters.ipRefundDay.count(ip) >= REFUND_CAPS.ip;
+}
+
+/**
+ * A replayed request_id never reaches Gemini, so it gives the hourly slot back
+ * (Checker MED-2), but only up to STAGE_REPLAY_LIMIT_PER_HOUR per user. Beyond
+ * that the replay keeps its slot, so replay traffic (consume RPC + storage
+ * reads) is bounded by replay limit + hourly cap per user (Checker LOW-C).
+ */
+export function releaseReplaySlot(userId: string): void {
+  if (limiters.userReplayHour.take(userId)) limiters.userHour.untake(userId);
 }
 
 /** For paid users the IP cap only logs (LOW-A); true when it would have blocked a free user. */
@@ -238,6 +251,8 @@ type Admin = NonNullable<ReturnType<typeof getSupabaseAdmin>>;
 
 let seededDay: string | null = null;
 let seeding: Promise<boolean> | null = null;
+/** Rows read per daily seed; far above the 1000 attempt ceiling. A full page is logged (Checker INFO). */
+export const SEED_ROW_LIMIT = 5000;
 
 export interface GenerationSeedRow {
   status: string | null;
@@ -282,12 +297,16 @@ export async function seedGuardFromDb(admin: Admin): Promise<boolean> {
       .from("generations")
       .select("status,output_size,options")
       .gte("created_at", `${day}T00:00:00Z`)
-      .limit(5000);
+      .limit(SEED_ROW_LIMIT);
     if (error) {
       console.warn(`[Stage] guard seed failed (staging stays paused until it succeeds): ${error.message}`);
       return false;
     }
-    const counts = seedCountsFromRows((data ?? []) as GenerationSeedRow[]);
+    const rows = (data ?? []) as GenerationSeedRow[];
+    if (rows.length >= SEED_ROW_LIMIT) {
+      console.warn(`[Stage] guard seed read a full page (${SEED_ROW_LIMIT} rows); today's counts may be undercounted`);
+    }
+    const counts = seedCountsFromRows(rows);
     geminiGuard.seed(counts);
     seededDay = day;
     console.log(`[Stage] guard seeded day=${day} successes=${counts.requests} attempts=${counts.attempts} est_cost_usd=${counts.costUsd.toFixed(2)}`);
@@ -556,9 +575,10 @@ stageRouter.post("/", async (c) => {
     if (consume.status === "already_processed") {
       // (a) Finished before and stored → replay without regenerating or charging.
       const replay = await loadReplay(admin, user.id, requestId, fields.image_id);
-      // Replays and 409s never reach Gemini: give the hourly slot back (Checker MED-2).
+      // Replays and 409s never reach Gemini: give the hourly slot back (Checker
+      // MED-2), bounded per user per hour (Checker LOW-C).
       if (replay.stored) {
-        limiters.userHour.untake(user.id);
+        releaseReplaySlot(user.id);
         const s = replay.stored;
         console.log(`[Stage] replay user=${user.id} req=${requestId} image=${s.imageId}`);
         return c.json({
@@ -577,7 +597,7 @@ stageRouter.post("/", async (c) => {
         });
       }
       if (replay.legacy) {
-        limiters.userHour.untake(user.id);
+        releaseReplaySlot(user.id);
         console.log(`[Stage] legacy replay user=${user.id} req=${requestId}`);
         return c.json({
           request_id: requestId,
