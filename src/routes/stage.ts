@@ -175,6 +175,9 @@ export function recordRefundedAttempt(userId: string, ip: string): void {
 /** IPs never go to logs in clear; a stable 8-hex fingerprint is enough to correlate. */
 const ipTag = (ip: string) => `ip=${fingerprint(ip)}`;
 
+/** Retry-After on the pre-auth 503: one constant so the value cannot name the reason class (Checker LOW-B). */
+export const PRE_AUTH_RETRY_AFTER_S = 300;
+
 /** Which proxy header names the client (Checker MED-A); see lib/ratelimit.ts. */
 export const TRUST_IP_HEADER: TrustIpHeader = env.TRUST_IP_HEADER;
 const ipHeaderReporter = new IpHeaderReporter(Date.now, HOUR, (l) => console.log(l), TRUST_IP_HEADER);
@@ -343,10 +346,11 @@ stageRouter.post("/", async (c) => {
   // ── 2. Spend guard: refuse before any upstream or DB work ─────────────────
   const guardDecision = geminiGuard.check();
   if (!guardDecision.ok) {
-    if (guardDecision.retryAfterS) c.header("Retry-After", String(guardDecision.retryAfterS));
-    // The reason goes to the log only (Checker LOW-3): this runs before token
-    // verification, so anyone could otherwise read which control tripped.
-    console.warn(`[Stage] paused reason=${guardDecision.reason} ${ipTag(ip)}`);
+    // Constant Retry-After: the real remainder (seconds to midnight vs the
+    // breaker cooldown) would tell an unauthenticated caller which control
+    // tripped (Checker LOW-B). The reason goes to the log only (Checker LOW-3).
+    c.header("Retry-After", String(PRE_AUTH_RETRY_AFTER_S));
+    console.warn(`[Stage] paused reason=${guardDecision.reason} retry_after_real_s=${guardDecision.retryAfterS ?? "-"} ${ipTag(ip)}`);
     return c.json({ error: "staging_paused", message: "Staging is temporarily paused. Please try again later." }, 503);
   }
 

@@ -10,6 +10,7 @@ import {
   isUserAttributableFailure,
   refundCapExceeded,
   recordRefundedAttempt,
+  PRE_AUTH_RETRY_AFTER_S,
   seedCountsFromRows,
   seedGuardFromDb,
 } from "./routes/stage";
@@ -56,6 +57,23 @@ describe("POST /api/stage gates", () => {
     // The reason stays in logs / Discord only (Checker LOW-3): the body must not reveal which control tripped.
     expect(body).not.toHaveProperty("reason");
     expect(JSON.stringify(body)).not.toMatch(/manual|daily_|breaker/);
+  });
+
+  test("the pre-auth 503 carries one constant Retry-After whatever tripped (Checker LOW-B)", async () => {
+    expect(PRE_AUTH_RETRY_AFTER_S).toBe(300);
+    // Manual trip: previously no header at all.
+    geminiGuard.trip();
+    const manual = await post("198.51.100.5", "x".repeat(40));
+    expect(manual.status).toBe(503);
+    expect(manual.headers.get("Retry-After")).toBe("300");
+    geminiGuard.reset();
+    // Breaker: previously the cooldown remainder (600 s), which named the reason class.
+    for (let i = 0; i < geminiGuard.opts.breakerThreshold; i++) geminiGuard.recordFailure(429);
+    const d = geminiGuard.check();
+    expect(d.ok).toBe(false);
+    const breaker = await post("198.51.100.6", "x".repeat(40));
+    expect(breaker.status).toBe(503);
+    expect(breaker.headers.get("Retry-After")).toBe("300");
   });
 
   test("a request with no usable client-IP header is not thrown into a shared bucket (Checker MED-A)", async () => {
