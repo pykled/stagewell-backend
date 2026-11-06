@@ -71,6 +71,13 @@ const envSchema = z.object({
   /** Unauthenticated / rejected-token attempts per IP per minute before 429. */
   STAGE_UNAUTH_PER_IP_PER_MINUTE: z.string().regex(/^\d+$/).catch("30"),
   /**
+   * Which proxy header names the client for per-IP limits (Checker MED-A):
+   * "xff-first" (default; first hop of X-Forwarded-For, what Railway's edge
+   * sets), "x-real-ip", or "fastly-client-ip". Verify on Railway with the
+   * hourly `[ClientIP] report` log line before changing it.
+   */
+  TRUST_IP_HEADER: z.enum(["xff-first", "x-real-ip", "fastly-client-ip"]).catch("xff-first"),
+  /**
    * Refunded attempts the user caused (content block, no image, Google 4xx) per
    * user / per IP per rolling 24 h before /api/stage answers 429. Stops a free
    * account from farming free attempts (Checker MED-1). Outages and timeouts

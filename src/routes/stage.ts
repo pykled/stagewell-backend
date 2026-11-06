@@ -31,6 +31,7 @@
  * Abuse controls (sec/gemini-key-hardening), in request order so the cheap
  * checks run first and nothing reaches Gemini unless every gate passes:
  *   1. per-IP sliding windows (minute + hour) and a per-IP cap on rejected auth
+ *      (client IP from ONE trusted header, TRUST_IP_HEADER; unresolvable → skipped)
  *   2. Gemini spend guard (daily request / cost ceilings, circuit breaker) → 503
  *   3. Supabase JWT verification
  *   4. body size, sniffed type, pixel dimensions
@@ -76,7 +77,7 @@ import {
   type ImageSize,
 } from "../lib/gemini";
 import { readImageDimensions } from "../lib/image-dims";
-import { SlidingWindowLimiter, InflightLimiter, clientIp } from "../lib/ratelimit";
+import { SlidingWindowLimiter, InflightLimiter, IpHeaderReporter, resolveClientIp, type TrustIpHeader } from "../lib/ratelimit";
 import { fingerprint } from "../lib/redact";
 
 const num = (v: string, fallback: number) => {
@@ -173,6 +174,10 @@ export function recordRefundedAttempt(userId: string, ip: string): void {
 
 /** IPs never go to logs in clear; a stable 8-hex fingerprint is enough to correlate. */
 const ipTag = (ip: string) => `ip=${fingerprint(ip)}`;
+
+/** Which proxy header names the client (Checker MED-A); see lib/ratelimit.ts. */
+export const TRUST_IP_HEADER: TrustIpHeader = env.TRUST_IP_HEADER;
+const ipHeaderReporter = new IpHeaderReporter(Date.now, HOUR, (l) => console.log(l), TRUST_IP_HEADER);
 
 // ─── Plan policy (allowlist: anything unknown is treated as free) ────────────
 const PAID_PLANS = new Set(["professional", "scale", "unlimited", "starter", "pro", "brokerage"]);
@@ -310,8 +315,15 @@ stageRouter.get("/", (c) => c.json({ ok: true }));
 
 stageRouter.post("/", async (c) => {
   // ── 0. Per-IP throttle (cheapest gate first; no DB, no auth call) ────────
-  const ip = clientIp((name) => c.req.header(name));
-  if (!limiters.ipMinute.take(ip) || !limiters.ipHour.take(ip)) {
+  // One trusted header source (TRUST_IP_HEADER). An unresolvable client gets a
+  // per-request key and skips the per-IP gates: there is no shared bucket one
+  // client could fill to lock everyone else out (Checker MED-A). The per-user
+  // gates below still apply to it.
+  const resolved = resolveClientIp((name) => c.req.header(name), TRUST_IP_HEADER);
+  const ip = resolved.ip;
+  ipHeaderReporter.note(resolved);
+  const ipTake = (lim: SlidingWindowLimiter) => !resolved.trusted || lim.take(ip);
+  if (!ipTake(limiters.ipMinute) || !ipTake(limiters.ipHour)) {
     console.warn(`[Stage] ip rate limited ${ipTag(ip)}`);
     c.header("Retry-After", "60");
     return c.json({ error: "rate_limited", message: "Too many requests. Please wait a minute." }, 429);
@@ -321,7 +333,7 @@ stageRouter.post("/", async (c) => {
   const authHeader = c.req.header("Authorization") ?? "";
   const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
   if (!token) {
-    if (!limiters.ipUnauth.take(ip)) {
+    if (!ipTake(limiters.ipUnauth)) {
       c.header("Retry-After", "60");
       return c.json({ error: "rate_limited", message: "Too many unauthenticated requests" }, 429);
     }
@@ -353,7 +365,7 @@ stageRouter.post("/", async (c) => {
     return c.json({ error: "server_error", message: "Auth service temporarily unavailable. Please try again." }, 503);
   }
   if (!user) {
-    if (!limiters.ipUnauth.take(ip)) {
+    if (!ipTake(limiters.ipUnauth)) {
       c.header("Retry-After", "60");
       return c.json({ error: "rate_limited", message: "Too many failed authentications" }, 429);
     }

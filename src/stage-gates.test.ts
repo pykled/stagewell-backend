@@ -58,6 +58,20 @@ describe("POST /api/stage gates", () => {
     expect(JSON.stringify(body)).not.toMatch(/manual|daily_|breaker/);
   });
 
+  test("a request with no usable client-IP header is not thrown into a shared bucket (Checker MED-A)", async () => {
+    // Before: every such request shared key "unknown" and the 21st got a 429 for everyone.
+    const max = limiters.ipMinute.max;
+    for (let i = 0; i < max + 5; i++) {
+      const res = await app.request("/api/stage", { method: "POST" });
+      expect(res.status).toBe(401);
+    }
+    // A garbage header is just as unresolvable.
+    for (let i = 0; i < max + 5; i++) {
+      const res = await app.request("/api/stage", { method: "POST", headers: { "x-forwarded-for": "not-an-ip" } });
+      expect(res.status).toBe(401);
+    }
+  });
+
   test("GET /api/stage health stub still answers", async () => {
     const res = await app.request("/api/stage");
     expect(res.status).toBe(200);
