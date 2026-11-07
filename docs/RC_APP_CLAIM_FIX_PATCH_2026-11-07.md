@@ -396,7 +396,9 @@ customer has purchases and the uid is new to RC) → `entitlements.active` is no
 `claim_subscription(uid, originalAppUserId = $RCAnonymousID:…)` writes the claim. The next RENEWAL
 resolves on the backend either through the UUID alias or through the claim. If they instead sign in
 to an account RC has already seen, RC transfers the receipt and sends `TRANSFER`, which the backend
-branch now handles. Payers who never open the app again stay unlinked; that is the backfill's job
+branch records as a claim only (r2, Option A: a TRANSFER never changes a plan; the destination's plan
+is set by the next INITIAL_PURCHASE/RENEWAL RC sends for it, and by the app's own RC sync meanwhile).
+Payers who never open the app again stay unlinked; that is the backfill's job
 (`scripts/rc-claim-backfill.mjs`, dry-run only, needs a confirmed identity per payer).
 
 ## Test plan (TestFlight build, RevenueCat SANDBOX, `REVENUECAT_PROCESS_SANDBOX=true` on a staging backend or read `webhook_events` only)
@@ -409,7 +411,7 @@ Static first: `cd app && npx tsc --noEmit && npx expo lint && npx jest` must pas
 | 2 | Anonymous payer signs in (the H1 case) | Fresh install → do NOT sign in → use a sandbox tester to buy via a debug entry point or an older build → then sign up/sign in | After sign-in, `[RevenueCat] claimSubscription result: claimedByOther=false` in logs; `subscription_claims` row `$RCAnonymousID:… → uid`; RC dashboard shows the uid aliased to the anonymous customer |
 | 3 | Purchase blocked when identity is wrong | Sign in; kill network right after sign-in so `logIn` fails twice (or force `ensureRevenueCatIdentity` to reject in a debug build) → tap Subscribe | "Please try again" alert, no `purchasePackage` call in logs, no RC transaction |
 | 4 | Signed-out paywall | If the paywall is reachable signed out, tap Subscribe | "Sign in required" alert, no purchase |
-| 5 | Restore on a second account (TRANSFER) | Device A: account A buys. Device B (or sign out → sign in as account B on A): Restore Purchases | RC sends `TRANSFER`; backend `webhook_events` row `transfer_moved`/`transfer_linked` with `user_id` = B; B's profile shows the plan; A's profile is `free`; B gets a claim row for A's original id |
+| 5 | Restore on a second account (TRANSFER) | Device A: account A buys. Device B (or sign out → sign in as account B on A): Restore Purchases | RC sends `TRANSFER`; backend `webhook_events` row with `user_id` = B and, because A is a signed-in user, `error = claim_conflict` (A's anonymous ids are not claimed for B) or `transfer_noop` for a pure UUID→UUID move. **Neither profile's plan changes**: A keeps its stored state until RC's next event for it, B's plan arrives with RC's next RENEWAL for the receipt (the app's RC sync shows the entitlement to B immediately). No `clamp_*`/`grant_*` ledger rows from this event |
 | 6 | Cold-start passive session with active entitlement | Account from #1, force-quit, relaunch | `setUserId` logs no error; a second `claim_subscription` call is a no-op (`claimed_by_other=false`), no duplicate claim rows |
 | 7 | Email sign-up awaiting confirmation | Sign up with email, do not confirm, open the app | Log `claimSubscription skipped: no session yet`; no 42501 error; after confirming, SIGNED_IN path claims |
 | 8 | Regression: manage-subscription upgrade/downgrade | From #1, upgrade to Scale, then schedule a downgrade | Identity gate passes silently (`aliased: false`), flows unchanged, PRODUCT_CHANGE webhook resolves to uid |
