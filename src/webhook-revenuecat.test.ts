@@ -281,7 +281,8 @@ describe("subscription lifecycle", () => {
     const e = ev();
     db.rpcError.server_grant_subscription_credits = { code: "XX000", message: "boom" };
     expect((await post(e)).status).toBe(500);
-    expect(db.event(e.id)!.error).toContain("boom");
+    expect(db.event(e.id)!.error).toContain("grant_subscription_credits failed: code=XX000");
+    expect(db.event(e.id)!.error).not.toContain("boom"); // raw DB text is never stored (LOW-3)
     db.rpcError.server_grant_subscription_credits = undefined;
     const r = await post(e);
     expect(r.status).toBe(200);

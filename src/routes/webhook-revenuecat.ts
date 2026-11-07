@@ -17,13 +17,23 @@
  *   EXPIRATION                   → downgrade to free + clamp credits, unless a later period is recorded;
  *                                  subscription_expires_at keeps the ended period for ordering checks
  *   NON_RENEWING_PURCHASE        → credit pack via grant_credit_pack (amount from PACK_CREDITS)
- *   TRANSFER                     → the store receipt moved from transferred_from to transferred_to:
- *                                  anonymous ids in transferred_from are claimed for the destination
- *                                  user (existing claims are re-pointed), a live paid period on a
- *                                  source profile is copied to the destination (never lowering it),
- *                                  and the source profile is downgraded to free + clamped. No credits
- *                                  are granted here; the next RENEWAL for the destination does that.
+ *   TRANSFER                     → RECORDS CLAIMS ONLY. The store receipt moved from transferred_from
+ *                                  to transferred_to; unclaimed anonymous ids in transferred_from are
+ *                                  claimed for the destination user when the destination is exactly
+ *                                  one existing profile and the source customer is not another
+ *                                  signed-in user. A TRANSFER never changes any profile's plan,
+ *                                  expiry, will_renew or credits — plan truth arrives only through
+ *                                  INITIAL_PURCHASE / RENEWAL / EXPIRATION for the destination.
+ *                                  (Checker r1 HIGH-1: the event names no product, so inferring plan
+ *                                  moves from profiles let an attacker with a $19 receipt and a
+ *                                  victim's UUID take the victim's plan.)
  * Everything else (TEST, SUBSCRIPTION_EXTENDED, …) is acknowledged with 200 and ignored.
+ *
+ * Claims (subscription_claims: rc_app_user_id → supabase_user_id) are append-only from this route:
+ *   a claim is written with ON CONFLICT DO NOTHING and an existing claim is never re-pointed to a
+ *   different user by any webhook path. A conflicting claim (or a TRANSFER whose source carries
+ *   another user's UUID) is logged as claim_conflict with fingerprints and nothing is written.
+ *   Re-pointing a claim is a manual, evidence-backed operation (see scripts/rc-claim-backfill.mjs).
  *
  * Idempotency:
  *   The event.id from RC is written to webhook_events BEFORE any state mutation.
@@ -46,7 +56,10 @@
  *
  * Logging:
  *   Ids never appear in full. UUIDs log as uuid:<first 8>, every other RC id as
- *   anon:<10 hex of sha256> (see fp()).
+ *   anon:<10 hex of sha256> (see fp()). Database errors are logged and recorded
+ *   on webhook_events.error as step + SQLSTATE code + a 10-hex fingerprint of the
+ *   message/details (see fail()); the raw message, which can carry key values,
+ *   is never written anywhere by this route.
  *
  * Authorization:
  *   RC sends the configured value in the Authorization header. Both the raw
@@ -230,7 +243,7 @@ type Resolved = { userId: string; via: "app_user_id" | "alias" | "claim" } | { u
 async function existingProfiles(supabase: SupabaseClient, uuids: string[]): Promise<Set<string>> {
   if (uuids.length === 0) return new Set();
   const { data, error } = await supabase.from("profiles").select("user_id").in("user_id", uuids);
-  if (error) throw new Error(`profiles lookup failed: code=${error.code} msg=${error.message}`);
+  if (error) throw fail("profiles_lookup", error);
   return new Set((data ?? []).map((r: { user_id: string }) => String(r.user_id).toLowerCase()));
 }
 
@@ -242,7 +255,7 @@ async function claimsFor(supabase: SupabaseClient, rcIds: string[]): Promise<Map
     .from("subscription_claims")
     .select("rc_app_user_id, supabase_user_id")
     .in("rc_app_user_id", rcIds);
-  if (error) throw new Error(`subscription_claims lookup failed: code=${error.code} msg=${error.message}`);
+  if (error) throw fail("subscription_claims_lookup", error);
   for (const r of (data ?? []) as Array<{ rc_app_user_id: string; supabase_user_id: string }>) {
     out.set(String(r.rc_app_user_id), String(r.supabase_user_id).toLowerCase());
   }
@@ -300,16 +313,38 @@ async function claimAliases(supabase: SupabaseClient, event: RCEvent, userId: st
   if (anon.length === 0) return;
   const owned = await claimsFor(supabase, anon);
   const rows: Array<{ rc_app_user_id: string; supabase_user_id: string }> = [];
+  const conflicts: string[] = [];
   for (const id of anon) {
     const owner = owned.get(id);
     if (owner === undefined) rows.push({ rc_app_user_id: id, supabase_user_id: userId });
-    else if (owner !== userId) log("warn", "alias_claimed_by_other", { ...ctx, alias: fp(id), owner: fp(owner) });
+    else if (owner !== userId) conflicts.push(id);
   }
+  if (conflicts.length > 0) logClaimConflict("alias", { ...ctx, conflicting: fps(conflicts), owners: ownersOf(owned, conflicts) });
   if (rows.length === 0) return;
-  // ignoreDuplicates = ON CONFLICT DO NOTHING: a concurrent claim by another account is never overwritten.
-  const { error } = await supabase.from("subscription_claims").upsert(rows, { onConflict: "rc_app_user_id", ignoreDuplicates: true });
-  if (error) throw fail("claim_aliases", error);
+  await writeClaims(supabase, "claim_aliases", rows);
   log("info", "aliases_claimed", { ...ctx, claimed: rows.length });
+}
+
+/**
+ * The only claim write in this route: ON CONFLICT DO NOTHING, so an id claimed
+ * concurrently by another account is never overwritten (first claim wins) and a
+ * replay after a failed delivery is a no-op for rows already present.
+ */
+async function writeClaims(supabase: SupabaseClient, step: string, rows: Array<{ rc_app_user_id: string; supabase_user_id: string }>) {
+  const { error } = await supabase.from("subscription_claims").upsert(rows, { onConflict: "rc_app_user_id", ignoreDuplicates: true });
+  if (error) throw fail(step, error);
+}
+
+/** Distinct, fingerprinted owners of the given claimed ids. */
+const ownersOf = (owned: Map<string, string>, ids: readonly string[]) =>
+  [...new Set(ids.map((id) => owned.get(id)).filter((o): o is string => o !== undefined))].slice(0, 10).map(fp);
+
+/**
+ * A webhook named an id that already belongs to a different account. Nothing is
+ * written; the line is the audit trail for a manual, evidence-backed decision.
+ */
+function logClaimConflict(path: "alias" | "transfer", fields: Record<string, unknown>) {
+  log("warn", "claim_conflict", { path, ...fields });
 }
 
 const isoOrNull = (ms: number | null) => (ms === null ? null : new Date(ms).toISOString());
@@ -321,11 +356,19 @@ const msOrNull = (iso: string | null | undefined) => {
 /** Epoch ms within Date's range (RC always sends numbers; anything else is treated as absent). */
 const finiteMs = (ms: unknown) => (typeof ms === "number" && Number.isFinite(ms) && ms > 0 && ms < 8.64e15 ? ms : null);
 
-function fail(step: string, err: { code?: string; message?: string; details?: string | null }) {
+/**
+ * Turn a Supabase/PostgREST error into an Error that is safe to log and to store
+ * on webhook_events.error: step, SQLSTATE code and a fingerprint of the raw
+ * message/details. The raw text can embed key values (a 23505 names the row),
+ * so it is hashed, never copied. The fingerprint still lets a line be matched
+ * against the database's own logs.
+ */
+function fail(step: string, err: { code?: string; message?: string; details?: string | null; hint?: string | null }) {
   if (err.code === "42P10") {
     log("error", step, { hint: "missing unique index idx_credit_ledger_meta_request_id — run migration 20260321_credit_consume_idempotency.sql" });
   }
-  return new Error(`${step} failed: code=${err.code} msg=${err.message} details=${err.details ?? ""}`);
+  const detailFp = createHash("sha256").update(`${err.message ?? ""}|${err.details ?? ""}|${err.hint ?? ""}`).digest("hex").slice(0, 10);
+  return new Error(`${step} failed: code=${err.code ?? "unknown"} fp=${detailFp}`);
 }
 
 // ─── Router ───────────────────────────────────────────────────────────────────
@@ -489,7 +532,9 @@ export function createRevenuecatWebhookRouter(deps: RevenuecatWebhookDeps = defa
       log("info", "done", { ...ctx, outcome: result.outcome });
       return c.json({ ok: true, outcome: result.outcome });
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      // fail() already reduced DB errors to step+code+fingerprint; anything else is a runtime error
+      // from this process (no row data), capped so a stray stack or payload cannot ride along.
+      const message = (err instanceof Error ? err.message : String(err)).slice(0, 200);
       log("error", "processing_failed", { ...base, user: fp(userId), error: message });
       await recordError(message);
       // Return 500 so RevenueCat retries the delivery
@@ -643,31 +688,33 @@ async function processEvent(
 
 // ─── TRANSFER ─────────────────────────────────────────────────────────────────
 
-type TransferOutcome = "transfer_linked" | "transfer_moved" | "transfer_noop";
+type TransferOutcome = "transfer_linked" | "transfer_noop";
 type TransferResult = { userId: string | null; linked: number; outcome?: TransferOutcome; error?: string };
 
 /**
  * RC moved a store receipt from the `transferred_from` customer to the
  * `transferred_to` customer (Restore Purchases on a device signed into another
- * account, or a dashboard transfer). Three idempotent steps:
- *   1. Every anonymous source id is claimed for the destination user; a claim
- *      another account held is re-pointed, because RC is authoritative about
- *      who owns the receipt now.
- *   2. Each source profile (UUID in transferred_from, or owner of a claim on a
- *      source id) that still shows a paid plan is downgraded to free and its
- *      credits clamped. subscription_expires_at is kept so a late RENEWAL for
- *      the moved period stays stale on the old account.
- *   3. The best *live* paid period found on a source (expiry in the future) is
- *      copied to the destination, but only if it is higher than, or the same
- *      tier with a later expiry than, what the destination already has. An
- *      expired or refunded period is never copied, and no credits are granted:
- *      the moved period's credits were already granted once, to the source.
- * The destination must resolve to exactly one profile; two different accounts
- * among the destination ids, a deleted account, or an unclaimed anonymous
- * destination are recorded as transfer_destination_unresolved:<reason>.
+ * account, or a dashboard transfer). This handler RECORDS CLAIMS ONLY:
+ *
+ *   - The destination must resolve to exactly one existing profile (a UUID with
+ *     a profiles row, or an anonymous id already claimed by one). Otherwise the
+ *     event is recorded as transfer_destination_unresolved:<reason>.
+ *   - The source must not be another signed-in user: if transferred_from carries
+ *     a UUID with a profile other than the destination, or an anonymous id that
+ *     another account has claimed, the whole event is a claim_conflict and
+ *     nothing is written. (A source UUID with no profile is a deleted account
+ *     and does not block.)
+ *   - Otherwise every unclaimed anonymous source id is claimed for the
+ *     destination in one ON CONFLICT DO NOTHING upsert. That is the only write,
+ *     so a failed delivery leaves no partial state and RC's retry simply runs
+ *     the same idempotent statement again.
+ *
+ * No profile column is read or written here. The moved receipt's plan reaches
+ * the destination through the next INITIAL_PURCHASE/RENEWAL RC sends for it
+ * (and the app's own RC sync meanwhile); an old source keeps its stored state
+ * until RC's EXPIRATION/RENEWAL for whatever it still holds.
  */
 async function processTransfer(supabase: SupabaseClient, event: RCEvent, base: Record<string, unknown>): Promise<TransferResult> {
-  const eventId = event.id;
   const from = Array.isArray(event.transferred_from) ? idList(event.transferred_from) : null;
   const to = Array.isArray(event.transferred_to) ? idList(event.transferred_to) : null;
   if (!from || !to || from.length === 0 || to.length === 0) {
@@ -684,99 +731,35 @@ async function processTransfer(supabase: SupabaseClient, event: RCEvent, base: R
   }
   const destId = dest.userId;
 
-  // Sources: UUIDs with a profile, plus owners (with a profile) of claims on anonymous source ids.
-  const fromUuids = [...new Set(from.filter(isUuid).map((x) => x.toLowerCase()))];
+  // Source identity: other users' UUIDs (with a profile) and existing claims on the anonymous ids.
+  const fromUuids = [...new Set(from.filter(isUuid).map((x) => x.toLowerCase()))].filter((u) => u !== destId);
   const fromAnon = from.filter((x) => !isUuid(x));
+  const sourceUsers = await existingProfiles(supabase, fromUuids);
   const owned = await claimsFor(supabase, fromAnon);
-  const have = await existingProfiles(supabase, [...new Set([...fromUuids, ...owned.values()])]);
-  const sources = new Set<string>([...fromUuids, ...owned.values()].filter((u) => have.has(u) && u !== destId));
+  const conflicting = fromAnon.filter((id) => { const o = owned.get(id); return o !== undefined && o !== destId; });
+  const unclaimed = fromAnon.filter((id) => !owned.has(id));
 
-  // 1. Claims: every anonymous source id now belongs to the destination (insert or re-point).
-  const rows = fromAnon
-    .filter((id) => owned.get(id) !== destId)
-    .map((rc_app_user_id) => ({ rc_app_user_id, supabase_user_id: destId }));
-  if (rows.length > 0) {
-    const { error } = await supabase.from("subscription_claims").upsert(rows, { onConflict: "rc_app_user_id" });
-    if (error) throw fail("transfer_claims", error);
-    log("info", "transfer_claims_written", { ...ctx, dest: fp(destId), linked: rows.length, repointed: rows.filter((r) => owned.has(r.rc_app_user_id)).length });
-  }
-
-  // 2. Sources: remember the best live period, then downgrade.
-  const now = new Date().toISOString();
-  let best: { plan: string; product: string | null; expiryMs: number; willRenew: boolean } | null = null;
-  let moved = false;
-  for (const src of sources) {
-    const { data: p, error } = await supabase
-      .from("profiles")
-      .select("plan, subscription_product_id, subscription_expires_at, subscription_will_renew")
-      .eq("user_id", src)
-      .maybeSingle();
-    if (error) throw fail("read_source_profile", error);
-    const plan = String(p?.plan ?? "free");
-    if (!p || plan === "free") continue;
-
-    const expiryMs = msOrNull(p.subscription_expires_at as string | null | undefined);
-    if (expiryMs !== null && expiryMs > Date.now()) {
-      const rank = TIER_RANK[plan] ?? 0;
-      const bestRank = best ? (TIER_RANK[best.plan] ?? 0) : -1;
-      if (!best || rank > bestRank || (rank === bestRank && expiryMs > best.expiryMs)) {
-        best = {
-          plan,
-          product: typeof p.subscription_product_id === "string" ? p.subscription_product_id : null,
-          expiryMs,
-          willRenew: p.subscription_will_renew !== false,
-        };
-      }
-    }
-
-    // The receipt left this account. Keep subscription_expires_at so the ordering guard stays armed.
-    const { error: downErr } = await supabase
-      .from("profiles")
-      .update({ plan: "free", subscription_product_id: null, subscription_will_renew: false, subscription_updated_at: now })
-      .eq("user_id", src);
-    if (downErr) throw fail("transfer_downgrade_source", downErr);
-    const { error: clampErr } = await supabase.rpc("clamp_credits_to_free_tier", {
-      p_user_id: src, p_request_id: `transfer_clamp:${eventId}`,
+  // An id another account owns, or unclaimed ids of a customer that carries another
+  // signed-in user's UUID: those ids are not the destination's identity. Write nothing.
+  if (conflicting.length > 0 || (unclaimed.length > 0 && sourceUsers.size > 0)) {
+    logClaimConflict("transfer", {
+      ...ctx, dest: fp(destId),
+      source_users: [...sourceUsers].slice(0, 10).map(fp),
+      conflicting: fps(conflicting), owners: ownersOf(owned, conflicting),
     });
-    if (clampErr) throw fail("clamp_credits_to_free_tier", clampErr);
-    log("info", "transfer_source_downgraded", { ...ctx, source: fp(src), prev: plan, live: expiryMs !== null && expiryMs > Date.now() });
-    moved = true;
+    return { userId: destId, linked: 0, error: "claim_conflict" };
   }
 
-  // 3. Destination: apply the best live period, never lowering what it already has.
-  if (best) {
-    const { data: d, error } = await supabase
-      .from("profiles")
-      .select("plan, subscription_expires_at")
-      .eq("user_id", destId)
-      .maybeSingle();
-    if (error) throw fail("read_destination_profile", error);
-    const destRank = TIER_RANK[String(d?.plan ?? "free")] ?? 0;
-    const destExpiry = msOrNull(d?.subscription_expires_at as string | null | undefined);
-    const bestRank = TIER_RANK[best.plan] ?? 0;
-    const higher = bestRank > destRank || (bestRank === destRank && (destExpiry === null || best.expiryMs > destExpiry));
-    if (higher) {
-      const { error: upErr } = await supabase
-        .from("profiles")
-        .update({
-          plan:                    best.plan,
-          subscription_product_id: best.product,
-          subscription_expires_at: isoOrNull(best.expiryMs),
-          subscription_will_renew: best.willRenew,
-          subscription_updated_at: now,
-        })
-        .eq("user_id", destId);
-      if (upErr) throw fail("transfer_update_destination", upErr);
-      log("info", "transfer_destination_updated", { ...ctx, dest: fp(destId), tier: best.plan });
-      moved = true;
-    } else {
-      log("info", "transfer_destination_kept", { ...ctx, dest: fp(destId), tier: String(d?.plan ?? "free"), offered: best.plan });
-    }
+  // Nothing to record (UUID → UUID move, or ids the destination already owns): the receipt's
+  // plan reaches the destination through RC's next INITIAL_PURCHASE/RENEWAL for it.
+  if (unclaimed.length === 0) {
+    log("info", "transfer_done", { ...ctx, dest: fp(destId), source_users: [...sourceUsers].slice(0, 10).map(fp), linked: 0, outcome: "transfer_noop" });
+    return { userId: destId, linked: 0, outcome: "transfer_noop" };
   }
-
-  const outcome: TransferOutcome = moved ? "transfer_moved" : rows.length > 0 ? "transfer_linked" : "transfer_noop";
-  log("info", "transfer_done", { ...ctx, dest: fp(destId), sources: sources.size, linked: rows.length, outcome });
-  return { userId: destId, linked: rows.length, outcome };
+  const rows = unclaimed.map((rc_app_user_id) => ({ rc_app_user_id, supabase_user_id: destId }));
+  await writeClaims(supabase, "transfer_claims", rows);
+  log("info", "transfer_done", { ...ctx, dest: fp(destId), linked: rows.length, outcome: "transfer_linked" });
+  return { userId: destId, linked: rows.length, outcome: "transfer_linked" };
 }
 
 export const revenuecatWebhookRouter = createRevenuecatWebhookRouter();
