@@ -24,7 +24,10 @@ class FakeDb {
   rpcs: Rpc[] = [];
   rpcError: Record<string, { code: string; message: string } | undefined> = {};
   insertError: { code: string; message: string } | null = null;
-  selectError: { table: string; code: string; message: string } | null = null;
+  selectError: { table: string; code: string; message: string; details?: string } | null = null;
+  /** Fails the next upsert on the named table once (simulates a transient write failure). */
+  upsertErrorOnce: { table: string; code: string; message: string; details?: string } | null = null;
+  upserts: Array<{ table: string; rows: Row[]; ignoreDuplicates: boolean }> = [];
 
   client(): SupabaseClient {
     const db = this;
@@ -93,6 +96,12 @@ class Query {
       return { error: null };
     }
     if (this.op === "upsert") {
+      this.db.upserts.push({ table: this.table, rows: this.rowsIn, ignoreDuplicates: Boolean(this.upsertOpts.ignoreDuplicates) });
+      if (this.db.upsertErrorOnce && this.db.upsertErrorOnce.table === this.table) {
+        const { code, message, details } = this.db.upsertErrorOnce;
+        this.db.upsertErrorOnce = null;
+        return { error: { code, message, details } };
+      }
       const key = this.upsertOpts.onConflict ?? "id";
       for (const row of this.rowsIn) {
         const existing = t.find((r) => r[key] === row[key]);
@@ -105,8 +114,8 @@ class Query {
       return { error: null };
     }
     if (this.db.selectError && this.db.selectError.table === this.table) {
-      const { code, message } = this.db.selectError;
-      return { data: null, error: { code, message } };
+      const { code, message, details } = this.db.selectError;
+      return { data: null, error: { code, message, details } };
     }
     return { data: this.rows(), error: null };
   }
@@ -591,7 +600,10 @@ function seedPaid(userId: string, over: Row = {}) {
 
 const claims = () => db.tables.subscription_claims.map((r) => `${r.rc_app_user_id}→${r.supabase_user_id}`).sort();
 
-describe("TRANSFER", () => {
+/** Snapshot of every profile row (deep copy) so a test can prove a TRANSFER changed nothing. */
+const profilesSnapshot = () => JSON.parse(JSON.stringify(db.tables.profiles));
+
+describe("TRANSFER (Option A: records claims only, never touches plan state)", () => {
   test("anonymous → signed-in user records a claim, no plan/credit change", async () => {
     seedProfile();
     const e = transfer([ANON2], [USER]);
@@ -632,58 +644,94 @@ describe("TRANSFER", () => {
     expect(db.rpcs.length).toBe(0);
   });
 
-  test("claimed anonymous id moves to the new owner; old owner is downgraded, new owner gets the live period", async () => {
+  test("a TRANSFER never changes plan, expiry, will_renew or credits for anyone", async () => {
+    // Every combination the old handler used to act on: live paid source, expired source,
+    // destination below / above the source, claimed and unclaimed anonymous sources.
+    const live = new Date(Date.now() + 20 * DAY).toISOString();
+    seedPaid(OTHER, { plan: "scale", subscription_product_id: "scale_monthly_39", subscription_expires_at: live });
+    seedPaid(USER, { plan: "unlimited", subscription_product_id: "unlimited_monthly_99", subscription_expires_at: new Date(Date.now() + 5 * DAY).toISOString() });
+    const THIRD = "77777777-6666-4555-8444-333333333333";
+    seedPaid(THIRD, { subscription_expires_at: new Date(Date.now() - DAY).toISOString() }); // expired source
+    const before = profilesSnapshot();
+    for (const e of [
+      transfer([OTHER], [USER]),            // live Scale source → Unlimited destination
+      transfer([USER], [OTHER]),            // live Unlimited source → Scale destination (would have been "moved")
+      transfer([THIRD], [USER]),            // expired source
+      transfer([ANON2], [OTHER]),           // unclaimed anonymous source → paid destination
+      transfer([ANON2, THIRD], [OTHER]),    // mixed
+    ]) {
+      const r = await post(e);
+      expect(r.status).toBe(200);
+    }
+    expect(db.tables.profiles).toEqual(before);
+    expect(db.rpcs).toEqual([]);
+    expect(db.upserts.every((u) => u.table === "subscription_claims")).toBe(true);
+  });
+
+  test("UUID → UUID transfer changes nothing: no claim rows, no profile writes", async () => {
+    seedPaid(OTHER, { plan: "scale", subscription_product_id: "scale_monthly_39" });
+    seedProfile();
+    const before = profilesSnapshot();
+    const e = transfer([OTHER], [USER]);
+    const r = await post(e);
+    expect(r.body).toEqual({ ok: true, outcome: "transfer_noop", linked: 0 });
+    expect(claims()).toEqual([]);
+    expect(db.tables.profiles).toEqual(before);
+    expect(db.upserts).toEqual([]);
+    expect(db.event(e.id)!.user_id).toBe(USER);
+  });
+
+  test("an anonymous id already claimed by another account is never re-pointed: claim_conflict, nothing written", async () => {
     const expiry = new Date(Date.now() + 20 * DAY).toISOString();
     seedPaid(OTHER, { subscription_expires_at: expiry });
     seedProfile(); // USER free
     db.tables.subscription_claims.push({ rc_app_user_id: ANON2, supabase_user_id: OTHER });
+    const before = profilesSnapshot();
     const e = transfer([ANON2], [USER]);
     const r = await post(e);
-    expect(r.body).toEqual({ ok: true, outcome: "transfer_moved", linked: 1 });
-    expect(claims()).toEqual([`${ANON2}→${USER}`]);
-    const to = db.profile(USER)!;
-    expect(to.plan).toBe("professional");
-    expect(to.subscription_product_id).toBe("professional_monthly_19");
-    expect(to.subscription_expires_at).toBe(expiry);
-    expect(to.subscription_will_renew).toBe(true);
-    const from = db.profile(OTHER)!;
-    expect(from.plan).toBe("free");
-    expect(from.subscription_product_id).toBeNull();
-    expect(from.subscription_will_renew).toBe(false);
-    expect(from.subscription_expires_at).toBe(expiry); // kept so a late RENEWAL for this period stays stale
-    expect(db.rpcs).toEqual([{ name: "clamp_credits_to_free_tier", args: { p_user_id: OTHER, p_request_id: `transfer_clamp:${e.id}` } }]);
+    expect(r.status).toBe(200);
+    expect(r.body).toEqual({ ok: false, reason: "claim_conflict" });
+    expect(claims()).toEqual([`${ANON2}→${OTHER}`]);
+    expect(db.tables.profiles).toEqual(before);
+    expect(db.rpcs).toEqual([]);
+    expect(db.upserts).toEqual([]);
+    expect(db.event(e.id)!.error).toBe("claim_conflict");
+    expect(db.event(e.id)!.user_id).toBe(USER);
+    const out = logged.join("\n");
+    expect(out).toContain('"step":"claim_conflict"');
+    expect(out).toContain('"path":"transfer"');
+    expect(out).not.toContain("606c62b3e26742cb8c074c6a3470bb6f");
+    expect(out).toMatch(/"owners":\["uuid:99999999"\]/);
   });
 
-  test("UUID → UUID transfer downgrades the source and copies to the destination without claim rows", async () => {
-    seedPaid(OTHER, { plan: "scale", subscription_product_id: "scale_monthly_39" });
+  test("anonymous ids of a source that belongs to another signed-in user are not claimed for the destination", async () => {
+    // The source customer carries OTHER's UUID, so its anonymous ids are OTHER's devices.
+    seedPaid(OTHER);
     seedProfile();
-    const e = transfer([OTHER], [USER]);
+    const e = transfer([OTHER, ANON2], [USER]);
     const r = await post(e);
-    expect(r.body).toEqual({ ok: true, outcome: "transfer_moved", linked: 0 });
+    expect(r.body).toEqual({ ok: false, reason: "claim_conflict" });
     expect(claims()).toEqual([]);
-    expect(db.profile(USER)!.plan).toBe("scale");
-    expect(db.profile(OTHER)!.plan).toBe("free");
+    expect(db.upserts).toEqual([]);
+    expect(db.profile(OTHER)!.plan).toBe("professional");
+    expect(logged.join("\n")).toMatch(/"source_users":\["uuid:99999999"\]/);
   });
 
-  test("an expired or refunded source period is never resurrected on the destination", async () => {
-    seedPaid(OTHER, { subscription_expires_at: new Date(Date.now() - DAY).toISOString() });
+  test("a source UUID with no profile (deleted account) does not block claiming its anonymous ids", async () => {
     seedProfile();
-    const e = transfer([OTHER], [USER]);
+    const e = transfer([OTHER, ANON2], [USER]); // OTHER has no profiles row
     const r = await post(e);
-    expect(r.body.ok).toBe(true);
-    expect(db.profile(USER)!.plan).toBe("free");
-    expect(db.profile(USER)!.subscription_product_id).toBeUndefined();
-    expect(db.profile(OTHER)!.plan).toBe("free"); // source still loses the moved receipt
+    expect(r.body).toEqual({ ok: true, outcome: "transfer_linked", linked: 1 });
+    expect(claims()).toEqual([`${ANON2}→${USER}`]);
   });
 
-  test("the destination is never downgraded by a transfer", async () => {
-    seedPaid(OTHER); // professional, +20d
-    seedPaid(USER, { plan: "unlimited", subscription_product_id: "unlimited_monthly_99", subscription_expires_at: new Date(Date.now() + 10 * DAY).toISOString() });
-    const e = transfer([OTHER], [USER]);
-    expect((await post(e)).body.ok).toBe(true);
-    expect(db.profile(USER)!.plan).toBe("unlimited");
-    expect(db.profile(USER)!.subscription_product_id).toBe("unlimited_monthly_99");
-    expect(db.profile(OTHER)!.plan).toBe("free");
+  test("the claim write is a single ON CONFLICT DO NOTHING upsert (first claim wins under a race)", async () => {
+    seedProfile();
+    await post(transfer([ANON2, ANON], [USER]));
+    expect(db.upserts).toEqual([{
+      table: "subscription_claims", ignoreDuplicates: true,
+      rows: [{ rc_app_user_id: ANON2, supabase_user_id: USER }, { rc_app_user_id: ANON, supabase_user_id: USER }],
+    }]);
   });
 
   test("source and destination resolving to the same user is a no-op", async () => {
@@ -693,19 +741,46 @@ describe("TRANSFER", () => {
     expect((await post(e)).body).toEqual({ ok: true, outcome: "transfer_noop", linked: 0 });
     expect(db.profile(USER)!.plan).toBe("professional");
     expect(db.rpcs.length).toBe(0);
+    expect(db.upserts).toEqual([]);
   });
 
-  test("replaying a processed transfer after a failure does not clamp or copy twice", async () => {
+  test("retry safety: a failed claim write is a 500 with no partial state, and RC's redelivery completes it", async () => {
     seedPaid(OTHER);
     seedProfile();
-    const e = transfer([ANON2, OTHER], [USER]);
+    const before = profilesSnapshot();
+    const e = transfer([ANON2, ANON], [USER]);
+    db.upsertErrorOnce = { table: "subscription_claims", code: "57014", message: "canceling statement due to statement timeout", details: "Key (rc_app_user_id)=($RCAnonymousID:606c62b3e26742cb8c074c6a3470bb6f)" };
+    const r1 = await post(e);
+    expect(r1.status).toBe(500);
+    expect(claims()).toEqual([]);                       // nothing half-written
+    expect(db.tables.profiles).toEqual(before);
+    expect(db.rpcs).toEqual([]);
+    expect(db.event(e.id)!.error).toBe("transfer_claims failed: code=57014 fp=" + db.event(e.id)!.error.split("fp=")[1]);
+    expect(db.event(e.id)!.error).not.toContain("606c62b3");
+    expect(logged.join("\n")).not.toContain("606c62b3e26742cb8c074c6a3470bb6f");
+    // RC retries the same event id.
+    const r2 = await post(e);
+    expect(r2.status).toBe(200);
+    expect(r2.body).toEqual({ ok: true, outcome: "transfer_linked", linked: 2 });
+    expect(claims()).toEqual([`${ANON2}→${USER}`, `${ANON}→${USER}`].sort());
+    expect(db.tables.profiles).toEqual(before);
+    expect(db.rpcs).toEqual([]);
+    expect(db.event(e.id)!.error).toBeNull();
+    expect(db.event(e.id)!.user_id).toBe(USER);
+  });
+
+  test("replaying a processed transfer after a recorded failure writes nothing twice", async () => {
+    seedPaid(OTHER);
+    seedProfile();
+    const e = transfer([ANON2], [USER]);
     await post(e);
     db.event(e.id)!.error = "simulated";
     const r = await post(e);
-    expect(r.body.ok).toBe(true);
+    expect(r.body).toEqual({ ok: true, outcome: "transfer_noop", linked: 0 });
     expect(claims()).toEqual([`${ANON2}→${USER}`]);
-    expect(db.rpcs.map((x) => x.name)).toEqual(["clamp_credits_to_free_tier"]);
-    expect(db.profile(USER)!.plan).toBe("professional");
+    expect(db.rpcs).toEqual([]);
+    expect(db.profile(OTHER)!.plan).toBe("professional");
+    expect(db.profile(USER)!.plan).toBe("free");
   });
 
   test("malformed transferred_from / transferred_to is recorded, not a 500", async () => {
@@ -746,6 +821,37 @@ describe("TRANSFER", () => {
   });
 });
 
+describe("database error logging (Checker r1 LOW-3)", () => {
+  const RAW = 'duplicate key value violates unique constraint "profiles_pkey"';
+  const DETAILS = "Key (user_id)=(11111111-2222-4333-8444-555555555555) already exists.";
+
+  test("a failing profile read logs and records only the step, code and a fingerprint", async () => {
+    seedProfile();
+    const e = ev();
+    db.selectError = { table: "profiles", code: "23505", message: RAW, details: DETAILS };
+    const r = await post(e);
+    expect(r.status).toBe(500);
+    const recorded = String(db.event(e.id)!.error);
+    expect(recorded).toMatch(/^profiles_lookup failed: code=23505 fp=[0-9a-f]{10}$/);
+    const out = logged.join("\n");
+    expect(out).toContain('"step":"processing_failed"');
+    expect(out).toContain("code=23505");
+    expect(out).not.toContain("profiles_pkey");
+    expect(out).not.toContain("Key (user_id)");
+    expect(recorded).not.toContain("Key (user_id)");
+  });
+
+  test("a failing RPC is recorded the same way", async () => {
+    seedProfile();
+    const e = ev();
+    db.rpcError.server_grant_subscription_credits = { code: "P0001", message: `assert_credit_caller: denied for ${USER}` };
+    const r = await post(e);
+    expect(r.status).toBe(500);
+    expect(String(db.event(e.id)!.error)).toMatch(/^grant_subscription_credits failed: code=P0001 fp=[0-9a-f]{10}$/);
+    expect(logged.join("\n")).not.toContain("assert_credit_caller");
+  });
+});
+
 describe("alias claims", () => {
   test("an anonymous alias of a resolved UUID customer is claimed for that user", async () => {
     seedProfile();
@@ -763,14 +869,19 @@ describe("alias claims", () => {
     expect(claims()).toEqual([`${ANON}→${USER}`]);
   });
 
-  test("an alias already claimed by another account is left alone and logged", async () => {
+  test("an alias already claimed by another account is left alone and logged as claim_conflict", async () => {
     seedProfile();
     db.tables.subscription_claims.push({ rc_app_user_id: ANON, supabase_user_id: OTHER });
     const e = ev({ type: "RENEWAL", aliases: [ANON, USER] });
     expect((await post(e)).body.ok).toBe(true);
     expect(claims()).toEqual([`${ANON}→${OTHER}`]);
-    expect(logged.join("\n")).toContain('"step":"alias_claimed_by_other"');
-    expect(logged.join("\n")).not.toContain("2a6059a728004b34ae2ff93c848137df");
+    const out = logged.join("\n");
+    expect(out).toContain('"step":"claim_conflict"');
+    expect(out).toContain('"path":"alias"');
+    expect(out).toMatch(/"owners":\["uuid:99999999"\]/);
+    expect(out).not.toContain("2a6059a728004b34ae2ff93c848137df");
+    // The plan change for the resolved UUID user still applies: identity conflicts never block billing truth.
+    expect(db.profile(USER)!.plan).toBe("professional");
   });
 
   test("a claim lookup failure surfaces as 500 so RC retries", async () => {
