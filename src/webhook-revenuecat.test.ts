@@ -5,6 +5,7 @@ import {
   authorized,
   createRevenuecatWebhookRouter,
   packCreditsFromProductId,
+  TIER_CAP,
   tierFromProductId,
   type RCEvent,
 } from "./routes/webhook-revenuecat";
@@ -191,11 +192,17 @@ describe("helpers", () => {
     expect(tierFromProductId(null)).toBeNull();
   });
   test("pack credits come from the product definitions", () => {
-    expect(packCreditsFromProductId("credits_10")).toBe(10);
-    expect(packCreditsFromProductId("credits_25")).toBe(25);
-    expect(packCreditsFromProductId("credits_50")).toBe(50);
+    expect(packCreditsFromProductId("credits_10")).toBe(10);   // Listing Kit
+    expect(packCreditsFromProductId("credits_25")).toBe(25);   // Top-up (Settings only)
+    expect(packCreditsFromProductId("credits_50")).toBe(50);   // dropped from the offering in 1.0.19; stored purchases still grant
     expect(packCreditsFromProductId("credits_pack_20")).toBe(20);
     expect(packCreditsFromProductId("credits_999")).toBeNull();
+  });
+  test("TIER_CAP is the rollover bank cap (2 × monthly) and free is 3 lifetime", () => {
+    // Must mirror server_grant_subscription_credits in 20261119_honest_rollover.sql:
+    // professional 30/60, scale 100/200, unlimited ("Brokerage") 400/800. No tier is uncapped.
+    expect(TIER_CAP).toEqual({ free: 3, professional: 60, scale: 200, unlimited: 800 });
+    for (const v of Object.values(TIER_CAP)) expect(typeof v).toBe("number");
   });
   test("authorized accepts raw and Bearer, rejects everything else", () => {
     expect(authorized(SECRET, SECRET)).toBe(true);
@@ -289,13 +296,42 @@ describe("subscription lifecycle", () => {
     expect(db.event(e.id)!.error).toBeNull();
   });
 
-  test("RENEWAL downgrade Scale→Professional clamps to 20", async () => {
+  // 1.0.19 honest rollover: a downgrade clamps to the lower plan's BANK cap
+  // (2 × monthly: 60 / 200 / 800), never to the old top-up target, so banked
+  // credits survive a downgrade up to what the new plan could ever hold.
+  test("RENEWAL downgrade Scale→Professional clamps to the 60-credit bank cap", async () => {
     seedProfile({ plan: "scale", subscription_expires_at: new Date(Date.now() - DAY).toISOString() });
     const e = ev({ type: "RENEWAL" });
     await post(e);
     expect(db.profile(USER)!.plan).toBe("professional");
     expect(db.rpcs.map((x) => x.name)).toEqual(["server_grant_subscription_credits", "clamp_credits_to_cap"]);
-    expect(db.rpcs[1]?.args).toEqual({ p_user_id: USER, p_cap: 20, p_request_id: `downgrade_clamp:${e.id}` });
+    expect(db.rpcs[1]?.args).toEqual({ p_user_id: USER, p_cap: 60, p_request_id: `downgrade_clamp:${e.id}` });
+  });
+
+  test("RENEWAL downgrade Unlimited→Professional clamps to 60, Unlimited→Scale to 200", async () => {
+    seedProfile({ plan: "unlimited", subscription_expires_at: new Date(Date.now() - DAY).toISOString() });
+    const e1 = ev({ type: "RENEWAL", product_id: "professional_monthly_19" });
+    await post(e1);
+    expect(db.rpcs.at(-1)?.args).toEqual({ p_user_id: USER, p_cap: 60, p_request_id: `downgrade_clamp:${e1.id}` });
+
+    db.tables.profiles = [];
+    seedProfile({ plan: "unlimited", subscription_expires_at: new Date(Date.now() - DAY).toISOString() });
+    const e2 = ev({ type: "RENEWAL", product_id: "scale_monthly_39" });
+    await post(e2);
+    expect(db.rpcs.at(-1)?.args).toEqual({ p_user_id: USER, p_cap: 200, p_request_id: `downgrade_clamp:${e2.id}` });
+  });
+
+  test("the legacy unlimited SKU still grants as plan 'unlimited' (the server maps it to 400/800); no clamp on renewal or upgrade", async () => {
+    seedProfile({ plan: "unlimited", subscription_expires_at: new Date(Date.now() - DAY).toISOString() });
+    const e = ev({ type: "RENEWAL", product_id: "unlimited_monthly_99" });
+    await post(e);
+    expect(db.rpcs).toEqual([{ name: "server_grant_subscription_credits", args: { p_user_id: USER, p_plan: "unlimited", p_event_id: e.id } }]);
+
+    db.tables.profiles = [];
+    seedProfile({ plan: "professional", subscription_expires_at: new Date(Date.now() + 10 * DAY).toISOString() });
+    const up = ev({ type: "PRODUCT_CHANGE", product_id: "professional_monthly_19", new_product_id: "unlimited_monthly_99", expiration_at_ms: Date.now() + 40 * DAY });
+    expect((await post(up)).body.outcome).toBe("upgraded");
+    expect(db.rpcs.map((x) => x.name)).not.toContain("clamp_credits_to_cap");
   });
 
   test("out-of-order: older RENEWAL after a newer one does not overwrite", async () => {
