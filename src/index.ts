@@ -10,6 +10,7 @@ import { renderDemoPage, serveDemoImage, serveDemoFont } from "./routes/demo-pag
 import { demoGoRouter, logDemoView } from "./routes/demo-events";
 import { smartleadRouter } from "./routes/webhook-smartlead";
 import { geminiGuard } from "./lib/gemini";
+import { watermarkStatus } from "./lib/watermark";
 import { logger } from "hono/logger";
 
 const app = new Hono();
@@ -51,12 +52,15 @@ app.onError((err, c) => {
 // deliberately absent: /health is public and the reason would tell an attacker
 // whether their ceiling/breaker attack worked (Checker LOW-3). The reason is in
 // the guard log line and the Discord alert.
-app.get("/health", (c) => {
+// `watermark` tells the deploy check whether sharp loaded on this host: free-plan
+// staged images on /l/:id are served 503 (never clean) while it is unavailable.
+app.get("/health", async (c) => {
   const g = geminiGuard.snapshot();
   return c.json({
     status: "ok",
-    build: "listing-page+smartlead+demo+sec-hardening",
+    build: "listing-page+smartlead+demo+sec-hardening+share-page",
     staging: g.tripped ? "paused" : env.GEMINI_API_KEY ? "available" : "not_configured",
+    watermark: await watermarkStatus(),
   });
 });
 
