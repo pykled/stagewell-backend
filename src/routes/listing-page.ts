@@ -1,15 +1,23 @@
 /**
- * Public, shareable listing page: GET /l/:listingId
+ * Public, shareable listing page: GET /l/:listingId  (1.0.19 item 4)
  *
  * Server-rendered HTML (no auth, no React) showing every staged room in a
- * listing as a before/after slider. The listing UUID is the share secret:
- * anyone with the link can view the photos, nobody can enumerate listings.
+ * listing as a before/after slider, with the listing agent's card (name,
+ * brokerage, license number, phone from `profiles`; placeholders when empty),
+ * a "virtually staged" statement and a link to the unaltered original next to
+ * every staged photo. The listing UUID is the share secret: anyone with the
+ * link can view the photos, nobody can enumerate listings. The page is
+ * `noindex` (meta + header) until an opt-in "public" switch exists (1.0.20).
+ *
+ * Out of scope here, on purpose: lead form, outbound email, view counter in
+ * the app (1.0.20, Tier A). Views are logged as one `listing_event` line.
  *
  * Photos live in the private `stagewell` bucket, so the page never embeds
  * storage URLs directly. It points at GET /l/:listingId/img/:imageId/:kind,
- * which checks the image belongs to the listing and 302s to a short-lived
- * signed URL. That keeps og:image stable for link previews while signed URLs
- * keep expiring.
+ * which checks the image belongs to the listing and either 302s to a
+ * short-lived signed URL (paid plans, and every original) or, for free-plan
+ * listings, streams the staged image through the server-side watermark
+ * (lib/watermark.ts) so the clean result never leaves the bucket.
  *
  * Data model (see lib/storage.ts): `images` rows are keyed `{imageId}_{variant}`.
  * The `full` row is the staged result and usually carries `original_path`;
@@ -18,18 +26,42 @@
 import { Hono } from "hono";
 import { getSupabaseAdmin } from "../lib/supabase-admin";
 import { isUuid } from "../lib/storage";
+import { fingerprint } from "../lib/redact";
+import { watermarkJpeg } from "../lib/watermark";
 import { env } from "../env";
 import { renderDemoPage } from "./demo-page";
-import { logDemoView } from "./demo-events";
+import { APP_STORE_URL, logDemoView, logListingView } from "./demo-events";
+import { policyForPlan } from "./stage";
 
 const SIGNED_URL_TTL_S = 60 * 60;
 const IMAGE_ID_RE = /^[A-Za-z0-9-]{1,100}$/;
+/** Owner plan per listing, so a page with 6 rooms does not cost 12 extra profile reads. */
+const PLAN_CACHE_TTL_MS = 60_000;
+const PLAN_CACHE_MAX = 500;
 
-interface Room {
+export interface Room {
   imageId: string;
   roomType: string;
   style: string;
   hasBefore: boolean;
+}
+
+/** What the page shows about the agent. Every field is already trimmed and capped; `null` = placeholder. */
+export interface AgentCard {
+  name: string | null;
+  brokerage: string | null;
+  license: string | null;
+  phone: string | null;
+}
+
+export interface ListingPageData {
+  base: string;
+  listingId: string;
+  title: string;
+  rooms: Room[];
+  agent: AgentCard;
+  /** Free-plan listing: images come back watermarked and the page says so. */
+  watermarked: boolean;
 }
 
 interface ImageRow {
@@ -41,6 +73,23 @@ interface ImageRow {
   style: string;
   created_at: string;
 }
+
+interface ProfileRow {
+  plan: string | null;
+  agent_name?: string | null;
+  license_number?: string | null;
+  phone?: string | null;
+  brokerage?: string | null;
+}
+
+export const PLACEHOLDERS = {
+  name: "Listing agent",
+  license: "License # not added yet",
+  brokerage: "Brokerage not added yet",
+  phone: "Phone not added yet",
+} as const;
+
+const FIELD_MAX = { name: 80, brokerage: 80, license: 40, phone: 40 } as const;
 
 function esc(s: string): string {
   return s
@@ -59,9 +108,43 @@ function label(s: string): string {
   return s.replace(/[_-]+/g, " ").replace(/\b\w/g, (ch) => ch.toUpperCase());
 }
 
-async function loadRows(listingId: string): Promise<ImageRow[] | null> {
-  const admin = getSupabaseAdmin();
-  if (!admin) return null;
+/** Trim, drop control characters, cap. Empty → null (placeholder). */
+export function cleanField(v: unknown, max: number): string | null {
+  if (typeof v !== "string") return null;
+  // eslint-disable-next-line no-control-regex
+  const t = v.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
+  return t.length ? t : null;
+}
+
+export function agentFromProfile(p: ProfileRow | null | undefined): AgentCard {
+  return {
+    name: cleanField(p?.agent_name, FIELD_MAX.name),
+    brokerage: cleanField(p?.brokerage, FIELD_MAX.brokerage),
+    license: cleanField(p?.license_number, FIELD_MAX.license),
+    phone: cleanField(p?.phone, FIELD_MAX.phone),
+  };
+}
+
+/** tel: href from a display phone; null when it does not look like a dialable number. */
+export function telHref(phone: string | null): string | null {
+  if (!phone) return null;
+  const digits = phone.replace(/[^\d+]/g, "");
+  const n = digits.startsWith("+") ? digits : digits.length === 10 ? `+1${digits}` : digits.length === 11 && digits.startsWith("1") ? `+${digits}` : null;
+  return n && /^\+\d{8,15}$/.test(n) ? `tel:${n}` : null;
+}
+
+function initials(name: string | null): string {
+  if (!name) return "SW";
+  const parts = name.split(" ").filter((p) => /^[A-Za-z]/.test(p));
+  const s = parts.slice(0, 2).map((p) => p[0]!.toUpperCase()).join("");
+  return s || "SW";
+}
+
+// ─── Data access ─────────────────────────────────────────────────────────────
+
+type Admin = NonNullable<ReturnType<typeof getSupabaseAdmin>>;
+
+async function loadRows(admin: Admin, listingId: string): Promise<ImageRow[] | null> {
   const { data, error } = await admin
     .from("images")
     .select("id,variant,storage_path,original_path,room_type,style,created_at")
@@ -71,13 +154,13 @@ async function loadRows(listingId: string): Promise<ImageRow[] | null> {
     .in("variant", ["full", "original"])
     .order("created_at", { ascending: true });
   if (error) {
-    console.error(`[ListingPage] images read failed ${listingId}: ${error.message}`);
+    console.error(`[ListingPage] images read failed ${fingerprint(listingId)}: ${error.message}`);
     return null;
   }
   return (data ?? []) as ImageRow[];
 }
 
-function roomsFrom(rows: ImageRow[]): Room[] {
+export function roomsFrom(rows: ImageRow[]): Room[] {
   const originals = new Set(rows.filter((r) => r.variant === "original").map((r) => imageIdOf(r.id)));
   return rows
     .filter((r) => r.variant === "full")
@@ -91,6 +174,56 @@ function roomsFrom(rows: ImageRow[]): Room[] {
       };
     });
 }
+
+const AGENT_SELECT = "plan,agent_name,license_number,phone,brokerage";
+let warnedMissingColumns = false;
+
+/**
+ * Owner profile → agent card + plan. The agent columns ship in a separate
+ * migration (app/supabase/migrations/20261119_profile_agent_fields.sql); until it
+ * is applied PostgREST answers 42703, so fall back to `plan` only. Any other
+ * failure yields `plan: null`, which callers treat as free (fail closed).
+ */
+async function loadOwner(admin: Admin, userId: string): Promise<{ agent: AgentCard; plan: string | null }> {
+  let { data, error } = await admin.from("profiles").select(AGENT_SELECT).eq("user_id", userId).maybeSingle();
+  if (error && (error.code === "42703" || /does not exist|could not find/i.test(error.message))) {
+    if (!warnedMissingColumns) {
+      warnedMissingColumns = true;
+      console.warn("[ListingPage] profiles has no agent columns yet; showing placeholders (apply 20261119_profile_agent_fields.sql)");
+    }
+    ({ data, error } = await admin.from("profiles").select("plan").eq("user_id", userId).maybeSingle());
+  }
+  if (error) {
+    console.error(`[ListingPage] profile read failed: ${error.message}`);
+    return { agent: agentFromProfile(null), plan: null };
+  }
+  const row = (data ?? null) as ProfileRow | null;
+  return { agent: agentFromProfile(row), plan: row?.plan ?? "free" };
+}
+
+/** Unknown plan, missing profile or a read error all count as free → watermark. */
+export function isWatermarkedPlan(plan: string | null): boolean {
+  return policyForPlan((plan ?? "free").toLowerCase()).watermark;
+}
+
+const planCache = new Map<string, { watermarked: boolean; at: number }>();
+
+/** Tests only: the cache is keyed by listing id and would otherwise leak plan state between cases. */
+export function resetListingPlanCache(): void {
+  planCache.clear();
+}
+
+async function listingWatermarked(admin: Admin, listingId: string, userId: string): Promise<boolean> {
+  const hit = planCache.get(listingId);
+  if (hit && Date.now() - hit.at < PLAN_CACHE_TTL_MS) return hit.watermarked;
+  const { plan } = await loadOwner(admin, userId);
+  const watermarked = isWatermarkedPlan(plan);
+  if (planCache.size >= PLAN_CACHE_MAX) planCache.delete(planCache.keys().next().value!);
+  planCache.set(listingId, { watermarked, at: Date.now() });
+  return watermarked;
+}
+
+// ─── Rendering ───────────────────────────────────────────────────────────────
 
 function shell(opts: { title: string; description: string; url: string; ogImage?: string; body: string }): string {
   const { title, description, url, ogImage, body } = opts;
@@ -111,43 +244,51 @@ ${ogImage ? `<meta property="og:image" content="${esc(ogImage)}">
 <meta name="twitter:image" content="${esc(ogImage)}">` : `<meta name="twitter:card" content="summary">`}
 <meta name="twitter:title" content="${esc(title)}">
 <meta name="twitter:description" content="${esc(description)}">
-<meta name="robots" content="noindex">
+<meta name="robots" content="noindex, nofollow">
 <style>
-  :root { color-scheme: dark; --bg: #0B0B10; --card: #15151D; --line: #262633; --text: #F5F5F7; --muted: #9A9AAE; --accent: #8B5CF6; }
+  :root { color-scheme: light; --paper: #FAF9F7; --raised: #FFFFFF; --line: #E8E4DE; --ink: #111827; --ink2: #6B665F; --ink3: #8E897F; --navy: #0F2A44; --navy-deep: #0A1D30; --info: #3D5A80; --info-tint: #E8EEF5; --serif: "Libre Baskerville", Georgia, "Times New Roman", serif; --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
   * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; line-height: 1.5; -webkit-font-smoothing: antialiased; }
-  main { max-width: 1040px; margin: 0 auto; padding: 32px 16px 64px; }
-  header { margin-bottom: 28px; }
-  .brand { color: var(--accent); font-weight: 700; letter-spacing: .08em; text-transform: uppercase; font-size: 12px; }
-  h1 { font-size: clamp(24px, 4vw, 36px); margin: 6px 0 4px; line-height: 1.15; }
-  .sub { color: var(--muted); margin: 0; font-size: 15px; }
-  .rooms { display: grid; gap: 28px; }
-  figure { margin: 0; background: var(--card); border: 1px solid var(--line); border-radius: 16px; overflow: hidden; }
-  figcaption { padding: 12px 16px; font-size: 14px; color: var(--muted); display: flex; justify-content: space-between; gap: 12px; }
-  figcaption b { color: var(--text); font-weight: 600; }
-  .ba { position: relative; aspect-ratio: 4 / 3; background: #000; overflow: hidden; touch-action: pan-y; user-select: none; -webkit-user-select: none; }
+  body { margin: 0; background: var(--paper); color: var(--ink); font-family: var(--sans); line-height: 1.5; -webkit-font-smoothing: antialiased; }
+  main { max-width: 1040px; margin: 0 auto; padding: 0 16px 48px; }
+  .top { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 18px 0; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  .wordmark { font-family: var(--serif); font-size: 22px; color: var(--navy); text-decoration: none; }
+  .agent { display: flex; align-items: center; gap: 12px; font-size: 14px; }
+  .agent .avatar { width: 42px; height: 42px; border-radius: 50%; background: var(--navy); color: #fff; display: grid; place-items: center; font-weight: 700; font-size: 14px; letter-spacing: .02em; flex: 0 0 auto; }
+  .agent b { font-weight: 600; }
+  .agent small { display: block; color: var(--ink2); font-size: 12.5px; }
+  .agent a { color: var(--navy); text-decoration: none; }
+  .agent .ph { color: var(--ink3); }
+  .hero { padding: 26px 0 18px; }
+  h1 { font-family: var(--serif); font-weight: 400; font-size: clamp(28px, 4.2vw, 40px); line-height: 1.08; letter-spacing: -.012em; margin: 0 0 6px; }
+  .sub { color: var(--ink2); margin: 0 0 16px; font-size: 15px; }
+  .disc { display: flex; gap: 10px; align-items: flex-start; background: var(--info-tint); border: 1px solid #d7e1ee; border-radius: 12px; padding: 12px 14px; font-size: 13.5px; line-height: 1.45; color: var(--ink); }
+  .disc .i { width: 22px; height: 22px; border-radius: 50%; background: var(--info); color: #fff; display: grid; place-items: center; font-size: 12px; font-weight: 700; flex: 0 0 auto; font-family: var(--serif); }
+  .disc a { color: var(--navy); font-weight: 600; }
+  .rooms { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 18px; margin-top: 18px; align-items: start; }
+  figure { margin: 0; background: var(--raised); border: 1px solid var(--line); border-radius: 16px; overflow: hidden; }
+  figcaption { padding: 10px 14px; font-size: 13.5px; color: var(--ink); display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+  figcaption span { color: var(--ink2); font-size: 12.5px; }
+  figcaption .orig { color: var(--navy); font-weight: 600; font-size: 12.5px; text-decoration: none; white-space: nowrap; }
+  figcaption .orig.na { color: var(--ink3); font-weight: 500; }
+  .ba { position: relative; aspect-ratio: 16 / 11; background: #0A1D30; overflow: hidden; touch-action: pan-y; user-select: none; -webkit-user-select: none; }
   .ba img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
   .ba .before { clip-path: inset(0 calc(100% - var(--pos, 50%)) 0 0); }
   .ba .handle { position: absolute; top: 0; bottom: 0; left: var(--pos, 50%); width: 2px; margin-left: -1px; background: #fff; box-shadow: 0 0 12px rgba(0,0,0,.5); pointer-events: none; }
-  .ba .handle::after { content: "‹ ›"; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 40px; height: 40px; border-radius: 50%; background: var(--accent); color: #fff; font-size: 16px; font-weight: 700; display: grid; place-items: center; letter-spacing: 2px; box-shadow: 0 2px 10px rgba(0,0,0,.4); }
-  .ba .tag { position: absolute; top: 12px; padding: 3px 10px; border-radius: 999px; background: rgba(0,0,0,.6); font-size: 12px; font-weight: 600; letter-spacing: .04em; pointer-events: none; }
-  .ba .tag.l { left: 12px; } .ba .tag.r { right: 12px; background: var(--accent); }
+  .ba .handle::after { content: "‹ ›"; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 38px; height: 38px; border-radius: 50%; background: var(--navy); color: #fff; font-size: 15px; font-weight: 700; display: grid; place-items: center; letter-spacing: 2px; box-shadow: 0 2px 10px rgba(0,0,0,.35); }
+  .ba .tag { position: absolute; top: 10px; padding: 3px 10px; border-radius: 999px; background: rgba(17,24,39,.72); color: #fff; font-size: 11.5px; font-weight: 600; letter-spacing: .04em; pointer-events: none; }
+  .ba .tag.l { left: 10px; } .ba .tag.r { right: 10px; background: var(--navy); }
   .ba input[type=range] { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: ew-resize; }
-  .solo { display: block; width: 100%; height: auto; }
-  .empty { padding: 48px 16px; text-align: center; color: var(--muted); border: 1px dashed var(--line); border-radius: 16px; }
-  footer { margin-top: 40px; color: var(--muted); font-size: 13px; text-align: center; }
-  footer a { color: var(--accent); text-decoration: none; }
-  .demo-badge { display: inline-block; background: var(--accent); color: #fff; font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; padding: 3px 10px; border-radius: 999px; margin-bottom: 10px; }
-  .cta-block { margin-top: 40px; text-align: center; padding: 32px 20px; background: var(--card); border: 1px solid var(--line); border-radius: 16px; }
-  .cta-block p { color: var(--muted); font-size: 16px; margin: 0 0 16px; }
-  .cta-btn { display: inline-block; background: var(--accent); color: #fff; text-decoration: none; padding: 14px 28px; border-radius: 12px; font-size: 16px; font-weight: 600; letter-spacing: .01em; }
-  .cta-btn:hover { opacity: .9; }
+  .solo { display: block; width: 100%; aspect-ratio: 16 / 11; object-fit: contain; background: #0A1D30; }
+  .empty { padding: 48px 16px; text-align: center; color: var(--ink2); border: 1px dashed var(--line); border-radius: 16px; margin-top: 18px; }
+  .foot { border-top: 1px solid var(--line); margin-top: 28px; padding-top: 16px; font-size: 12.5px; color: var(--ink2); display: flex; justify-content: space-between; gap: 18px; flex-wrap: wrap; }
+  .foot a { color: var(--navy); text-decoration: none; font-weight: 600; }
+  .note { font-size: 12px; color: var(--ink3); margin-top: 10px; }
+  @media (max-width: 640px) { .top { padding: 14px 0; } .agent { width: 100%; } }
 </style>
 </head>
 <body>
 <main>
 ${body}
-<footer>Virtually staged with <a href="https://stagewell.app">Stagewell</a></footer>
 </main>
 <script>
   document.querySelectorAll(".ba input[type=range]").forEach(function (r) {
@@ -161,16 +302,94 @@ ${body}
 </html>`;
 }
 
+function agentBlock(a: AgentCard): string {
+  const tel = telHref(a.phone);
+  const name = a.name ? esc(a.name) : `<span class="ph">${PLACEHOLDERS.name}</span>`;
+  const brokerage = a.brokerage ? ` · ${esc(a.brokerage)}` : "";
+  const license = a.license ? `License #${esc(a.license)}` : `<span class="ph">${PLACEHOLDERS.license}</span>`;
+  const phone = a.phone
+    ? tel
+      ? `<a href="${esc(tel)}">${esc(a.phone)}</a>`
+      : esc(a.phone)
+    : `<span class="ph">${PLACEHOLDERS.phone}</span>`;
+  return `<div class="agent" itemscope itemtype="https://schema.org/RealEstateAgent">
+    <div class="avatar" aria-hidden="true">${esc(initials(a.name))}</div>
+    <div><b itemprop="name">${name}</b>${brokerage}<small>${license} · ${phone}</small></div>
+  </div>`;
+}
+
+export function renderListingPage(d: ListingPageData): string {
+  const { base, listingId, title, rooms, agent } = d;
+  const pageUrl = `${base}/l/${listingId}`;
+  const img = (r: Room, kind: "before" | "after") => `/l/${listingId}/img/${encodeURIComponent(r.imageId)}/${kind}`;
+  const count = rooms.length;
+  const agentName = agent.name ?? "the listing agent";
+
+  const figures = rooms
+    .map((r, i) => {
+      const room = esc(label(r.roomType));
+      const alt = `${label(r.roomType)} staged in ${label(r.style)} style`;
+      const origLink = r.hasBefore
+        ? `<a class="orig" href="${img(r, "before")}" target="_blank" rel="noopener">Original ↗</a>`
+        : `<span class="orig na">Original not on file</span>`;
+      const caption = `<figcaption><div>${room} <span>· ${esc(label(r.style))}</span></div>${origLink}</figcaption>`;
+      if (!r.hasBefore) {
+        return `<figure><img class="solo" src="${img(r, "after")}" alt="${esc(alt)}" loading="${i ? "lazy" : "eager"}">${caption}</figure>`;
+      }
+      return `<figure>
+  <div class="ba">
+    <img src="${img(r, "after")}" alt="${esc(alt)}" loading="${i ? "lazy" : "eager"}">
+    <img class="before" src="${img(r, "before")}" alt="${esc(label(r.roomType))}, unaltered original" loading="${i ? "lazy" : "eager"}">
+    <span class="tag l">ORIGINAL</span><span class="tag r">VIRTUALLY STAGED</span>
+    <div class="handle"></div>
+    <input type="range" min="0" max="100" value="50" aria-label="Drag to compare the original and the virtually staged photo">
+  </div>
+  ${caption}
+</figure>`;
+    })
+    .join("\n");
+
+  const body = `<header class="top">
+  <a class="wordmark" href="https://stagewell.app" rel="noopener">Stagewell</a>
+  ${agentBlock(agent)}
+</header>
+<section class="hero">
+  <h1>${esc(title)}</h1>
+  <p class="sub">${count === 0 ? "No staged rooms yet" : `${count} room${count === 1 ? "" : "s"} virtually staged`} · Listed by ${esc(agentName)}${agent.brokerage ? `, ${esc(agent.brokerage)}` : ""}</p>
+  <div class="disc" role="note"><div class="i" aria-hidden="true">i</div><div><b>These photos are virtually staged.</b> Furniture and decor were added digitally and are not included in the sale. Walls, windows, floors and room dimensions are unchanged. The unaltered original is provided next to every staged photo${count ? ` (<a href="#rooms">see the originals</a>)` : ""}.</div></div>
+</section>
+${count === 0 ? `<div class="empty">Staged photos for this listing will appear here.</div>` : `<div class="rooms" id="rooms">${figures}</div>`}
+<footer class="foot">
+  <div>Staged with Stagewell by the listing agent · Virtually staged</div>
+  <div>Are you an agent? <a href="${esc(APP_STORE_URL)}" rel="noopener">Stage your listing from your phone →</a></div>
+</footer>`;
+
+  return shell({
+    title: `${title} · Virtually staged`,
+    description: count ? `See ${count} virtually staged room${count === 1 ? "" : "s"} for ${title}, with the unaltered originals.` : `Virtually staged photos for ${title}.`,
+    url: pageUrl,
+    ogImage: rooms[0] ? `${base}${img(rooms[0], "after")}` : undefined,
+    body,
+  });
+}
+
 function notFound(): string {
   return shell({
     title: "Listing not found · Stagewell",
     description: "This listing does not exist or is no longer shared.",
     url: env.BACKEND_URL,
-    body: `<header><div class="brand">Stagewell</div><h1>Listing not found</h1><p class="sub">This link may have expired or the listing was removed.</p></header>`,
+    body: `<header class="top"><a class="wordmark" href="https://stagewell.app">Stagewell</a></header><section class="hero"><h1>Listing not found</h1><p class="sub">This link may have expired or the listing was removed.</p></section>`,
   });
 }
 
+// ─── Routes ──────────────────────────────────────────────────────────────────
+
 const listingPageRouter = new Hono();
+
+listingPageRouter.use("*", async (c, next) => {
+  await next();
+  c.header("X-Robots-Tag", "noindex, nofollow");
+});
 
 listingPageRouter.get("/demo", (c) => {
   const base = new URL(c.req.url).origin.replace(/^http:\/\/(?!localhost)/, "https://");
@@ -189,59 +408,31 @@ listingPageRouter.get("/:listingId", async (c) => {
 
   const { data: listing, error } = await admin
     .from("listings")
-    .select("id,title,is_archived")
+    .select("id,title,is_archived,user_id")
     .eq("id", listingId)
     .maybeSingle();
   if (error) {
-    console.error(`[ListingPage] listing read failed ${listingId}: ${error.message}`);
+    console.error(`[ListingPage] listing read failed ${fingerprint(listingId)}: ${error.message}`);
     return c.html(notFound(), 503);
   }
   if (!listing) return c.html(renderDemoPage(base), 200);
 
-  const rows = await loadRows(listingId);
+  const [rows, owner] = await Promise.all([loadRows(admin, listingId), loadOwner(admin, listing.user_id as string)]);
   if (rows === null) return c.html(notFound(), 503);
   const rooms = roomsFrom(rows);
+  const watermarked = isWatermarkedPlan(owner.plan);
+  planCache.set(listingId, { watermarked, at: Date.now() });
 
-  const pageUrl = `${base}/l/${listingId}`;
-  const img = (r: Room, kind: "before" | "after") => `/l/${listingId}/img/${encodeURIComponent(r.imageId)}/${kind}`;
-  const title = (listing.title as string)?.trim() || "Staged listing";
-  const count = rooms.length;
-
-  const figures = rooms
-    .map((r, i) => {
-      const caption = `<figcaption><b>${esc(label(r.roomType))}</b><span>${esc(label(r.style))}</span></figcaption>`;
-      const alt = `${label(r.roomType)} staged in ${label(r.style)} style`;
-      if (!r.hasBefore) {
-        return `<figure><img class="solo" src="${img(r, "after")}" alt="${esc(alt)}" loading="${i ? "lazy" : "eager"}">${caption}</figure>`;
-      }
-      return `<figure>
-  <div class="ba">
-    <img src="${img(r, "after")}" alt="${esc(alt)}" loading="${i ? "lazy" : "eager"}">
-    <img class="before" src="${img(r, "before")}" alt="${esc(label(r.roomType))} before staging" loading="${i ? "lazy" : "eager"}">
-    <span class="tag l">BEFORE</span><span class="tag r">AFTER</span>
-    <div class="handle"></div>
-    <input type="range" min="0" max="100" value="50" aria-label="Drag to compare before and after">
-  </div>
-  ${caption}
-</figure>`;
-    })
-    .join("\n");
-
-  const body = `<header>
-  <div class="brand">Stagewell</div>
-  <h1>${esc(title)}</h1>
-  <p class="sub">${count === 0 ? "No staged rooms yet" : `${count} staged room${count === 1 ? "" : "s"}${rooms.some((r) => r.hasBefore) ? " · drag to compare before and after" : ""}`}</p>
-</header>
-${count === 0 ? `<div class="empty">Staged photos for this listing will appear here.</div>` : `<div class="rooms">${figures}</div>`}`;
-
+  logListingView(c, { listing: fingerprint(listingId), plan: watermarked ? "free" : "paid", rooms: rooms.length });
   c.header("Cache-Control", "public, max-age=300");
   return c.html(
-    shell({
-      title: `${title} · Virtually staged`,
-      description: count ? `See ${count} virtually staged room${count === 1 ? "" : "s"} for ${title}.` : `Virtually staged photos for ${title}.`,
-      url: pageUrl,
-      ogImage: rooms[0] ? `${base}${img(rooms[0], "after")}` : undefined,
-      body,
+    renderListingPage({
+      base,
+      listingId,
+      title: (listing.title as string)?.trim() || "Staged listing",
+      rooms,
+      agent: owner.agent,
+      watermarked,
     }),
   );
 });
@@ -273,11 +464,29 @@ listingPageRouter.get("/:listingId/img/:imageId/:kind", async (c) => {
   const path = kind === "after" ? full?.storage_path : full?.original_path ?? original?.storage_path;
   if (!path) return c.text("Not found", 404);
 
+  // Staged result of a free-plan listing: never hand out the clean bytes.
+  if (kind === "after") {
+    const { data: listing, error: lErr } = await admin.from("listings").select("id,user_id").eq("id", listingId).maybeSingle();
+    if (lErr || !listing) return c.text(lErr ? "Unavailable" : "Not found", lErr ? 503 : 404);
+    if (await listingWatermarked(admin, listingId, listing.user_id as string)) {
+      const { data: file, error: dErr } = await admin.storage.from(env.STAGE_OUTPUT_BUCKET).download(path);
+      if (dErr || !file) {
+        console.error(`[ListingPage] download failed ${fingerprint(path)}: ${dErr?.message}`);
+        return c.text("Not found", 404);
+      }
+      const marked = await watermarkJpeg(new Uint8Array(await file.arrayBuffer()));
+      if (!marked) return c.text("Unavailable", 503); // fail closed; /health.watermark says why
+      c.header("Cache-Control", "public, max-age=1800");
+      c.header("Content-Type", "image/jpeg");
+      return c.body(marked.buffer as ArrayBuffer); // watermarkJpeg returns a fresh, unpooled copy
+    }
+  }
+
   const { data: signed, error: signErr } = await admin.storage
     .from(env.STAGE_OUTPUT_BUCKET)
     .createSignedUrl(path, SIGNED_URL_TTL_S);
   if (signErr || !signed?.signedUrl) {
-    console.error(`[ListingPage] sign failed ${path}: ${signErr?.message}`);
+    console.error(`[ListingPage] sign failed ${fingerprint(path)}: ${signErr?.message}`);
     return c.text("Not found", 404);
   }
   // Shorter than the signed URL's lifetime so a cached redirect never points at an expired URL.

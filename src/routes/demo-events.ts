@@ -104,6 +104,38 @@ export function logDemoView(c: Context, route: DemoRoute): void {
   });
 }
 
+/**
+ * Public listing page views (GET /l/:id). Same discipline as demo events: one
+ * JSON line, coarse fields only. The listing id is the share secret, so only its
+ * 8-hex fingerprint is logged (enough to count views per listing, useless to
+ * open the page). `plan` is the owner's plan class (free | paid), never a user id.
+ */
+export interface ListingEvent {
+  message: "listing_event";
+  level: "info";
+  evt: "share_page_viewed";
+  listing: string; // fingerprint(listingId)
+  plan: "free" | "paid";
+  rooms: number;
+  ua: UaClass;
+  ts: string;
+}
+
+export function logListingView(c: Context, e: Pick<ListingEvent, "listing" | "plan" | "rooms">): void {
+  if (c.req.method !== "GET") return;
+  const line: ListingEvent = {
+    message: "listing_event",
+    level: "info",
+    evt: "share_page_viewed",
+    listing: e.listing,
+    plan: e.plan,
+    rooms: e.rooms,
+    ua: classifyUa(c.req.header("user-agent")),
+    ts: new Date().toISOString(),
+  };
+  console.log(JSON.stringify(line));
+}
+
 function logTap(c: Context, via: "redirect" | "beacon"): void {
   emitDemoEvent({
     message: "demo_event",
