@@ -11,6 +11,7 @@ import { demoGoRouter, logDemoView } from "./routes/demo-events";
 import { smartleadRouter } from "./routes/webhook-smartlead";
 import { geminiGuard } from "./lib/gemini";
 import { watermarkStatus } from "./lib/watermark";
+import { getSupabaseAdmin } from "./lib/supabase-admin";
 import { logger } from "hono/logger";
 
 const app = new Hono();
@@ -54,12 +55,18 @@ app.onError((err, c) => {
 // the guard log line and the Discord alert.
 // `watermark` tells the deploy check whether sharp loaded on this host: free-plan
 // staged images on /l/:id are served 503 (never clean) while it is unavailable.
+/** Same preconditions /api/stage checks before answering 503 not_configured (key AND Supabase admin). */
+export function stagingState(tripped: string | null, hasKey: boolean, hasAdmin: boolean): "paused" | "available" | "not_configured" {
+  if (tripped) return "paused";
+  return hasKey && hasAdmin ? "available" : "not_configured";
+}
+
 app.get("/health", async (c) => {
   const g = geminiGuard.snapshot();
   return c.json({
     status: "ok",
-    build: "listing-page+smartlead+demo+sec-hardening+share-page",
-    staging: g.tripped ? "paused" : env.GEMINI_API_KEY ? "available" : "not_configured",
+    build: "listing-page+smartlead+demo+sec-hardening+share-page+cents-wm",
+    staging: stagingState(g.tripped, Boolean(env.GEMINI_API_KEY), Boolean(getSupabaseAdmin())),
     watermark: await watermarkStatus(),
   });
 });

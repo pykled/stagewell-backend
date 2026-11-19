@@ -32,7 +32,8 @@ import { SlidingWindowLimiter, resolveClientIp } from "../lib/ratelimit";
 import { env } from "../env";
 import { renderDemoPage } from "./demo-page";
 import { APP_STORE_URL, logDemoView, logListingView } from "./demo-events";
-import { policyForPlan, TRUST_IP_HEADER } from "./stage";
+import { TRUST_IP_HEADER } from "./stage";
+import { policyForPlan, effectivePlan } from "../lib/plan";
 
 const IMAGE_ID_RE = /^[A-Za-z0-9-]{1,100}$/;
 /** Owner plan per listing, so a page with 6 rooms does not cost 12 extra profile reads. */
@@ -204,22 +205,7 @@ async function loadOwner(admin: Admin, userId: string): Promise<{ agent: AgentCa
   return { agent: agentFromProfile(row), plan: effectivePlan(row) };
 }
 
-/**
- * `profiles.plan` is client-writable (20261015b leaves it unpinned because the
- * shipped app writes it), so a free user could PATCH plan='pro' and get clean
- * images. The subscription_* columns ARE pinned by that migration's guard
- * trigger and are written only by the RevenueCat webhook, so a paid plan counts
- * only with that proof: a product id and an expiry that has not passed.
- * Anything else is free (watermarked). (Checker M1.)
- */
-export function effectivePlan(row: ProfileRow | null, now = Date.now()): string {
-  const plan = (row?.plan ?? "free").toLowerCase();
-  if (!policyForPlan(plan).paid) return "free";
-  if (!row?.subscription_product_id) return "free";
-  const exp = row.subscription_expires_at ? Date.parse(row.subscription_expires_at) : NaN;
-  if (!Number.isFinite(exp) || exp <= now) return "free";
-  return plan;
-}
+export { effectivePlan };
 
 /** Unknown plan, missing profile or a read error all count as free → watermark. */
 export function isWatermarkedPlan(plan: string | null): boolean {
