@@ -103,15 +103,20 @@ const TIER_RANK: Record<string, number> = {
 };
 
 /**
- * Monthly credit cap per tier.
- * null = unlimited tier (daily-reset model — no static monthly cap to clamp to).
- * These must mirror the TIER_CREDITS constants in the mobile subscription store.
+ * Bank cap per tier = the most credits a plan can ever hold (2 × its monthly
+ * allowance), used as the downgrade clamp. Mirrors server_grant_subscription_credits
+ * in app/supabase/migrations/20261119_honest_rollover.sql (1.0.19 honest rollover):
+ *   professional ("Pro")        30 / month, banks to  60
+ *   scale        (legacy name) 100 / month, banks to 200
+ *   unlimited    ("Brokerage") 400 / month, banks to 800 — the daily-reset model is gone
+ *   free                         3 lifetime
+ * Pack credits sit outside the cap; the SQL clamps floor at cap + lifetime packs.
  */
-const TIER_CAP: Record<string, number | null> = {
+export const TIER_CAP: Record<string, number> = {
   free:         3,
-  professional: 20,
-  scale:        50,
-  unlimited:    null,
+  professional: 60,
+  scale:        200,
+  unlimited:    800,
 };
 
 /** Subscription product ids (App Store Connect / RC offering stagewell_v2). */
@@ -122,9 +127,11 @@ const PRODUCT_TIER: Record<string, Tier> = {
 };
 
 /**
- * Consumable credit packs (ASC: credits_10 $15, credits_25 $30, credits_50 $50;
- * credits_pack_20 is the id named in 20260915_pricing_v2_grants.sql).
- * Amounts are the product definitions — do not change them here.
+ * Consumable credit packs (ASC: credits_10 $14.99 "Listing Kit", credits_25 $29.99
+ * "Top-up", credits_50 $49.99 — removed from the RC offering in 1.0.19 but kept here
+ * so a purchase made before that still grants; credits_pack_20 is the id named in
+ * 20260915_pricing_v2_grants.sql). Pack credits never expire (the SQL grant cap and
+ * clamps exclude them). Amounts are the product definitions — do not change them here.
  */
 const PACK_CREDITS: Record<string, number> = {
   credits_10:      10,
@@ -623,11 +630,12 @@ async function processEvent(
     if (grantErr) throw fail("grant_subscription_credits", grantErr);
     log("info", "credits", { ...ctx, tier, prev: prevTier, granted: (grantData as { granted?: boolean } | null)?.granted ?? null });
 
-    // Effective downgrade clamp (e.g. Scale→Professional on RENEWAL). CANCELLATION
-    // only marks will_renew=false, so the clamp happens when the lower tier is live.
+    // Effective downgrade clamp (e.g. Scale→Professional on RENEWAL) to the lower
+    // plan's bank cap; banked credits up to that cap survive. CANCELLATION only
+    // marks will_renew=false, so the clamp happens when the lower tier is live.
     if ((TIER_RANK[tier] ?? 0) < (TIER_RANK[prevTier] ?? 0)) {
       const cap = TIER_CAP[tier];
-      if (cap !== null && cap !== undefined) {
+      if (cap !== undefined) {
         const { error: clampErr } = await supabase.rpc("clamp_credits_to_cap", {
           p_user_id: userId, p_cap: cap, p_request_id: `downgrade_clamp:${eventId}`,
         });
