@@ -23,17 +23,17 @@
  * The `full` row is the staged result and usually carries `original_path`;
  * legacy client uploads instead have a separate `{imageId}_original` row.
  */
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { getSupabaseAdmin } from "../lib/supabase-admin";
 import { isUuid } from "../lib/storage";
 import { fingerprint } from "../lib/redact";
-import { watermarkJpeg } from "../lib/watermark";
+import { watermarkJpeg, watermarkBusy, watermarkCacheGet, MAX_INPUT_BYTES } from "../lib/watermark";
+import { SlidingWindowLimiter, resolveClientIp } from "../lib/ratelimit";
 import { env } from "../env";
 import { renderDemoPage } from "./demo-page";
 import { APP_STORE_URL, logDemoView, logListingView } from "./demo-events";
-import { policyForPlan } from "./stage";
+import { policyForPlan, TRUST_IP_HEADER } from "./stage";
 
-const SIGNED_URL_TTL_S = 60 * 60;
 const IMAGE_ID_RE = /^[A-Za-z0-9-]{1,100}$/;
 /** Owner plan per listing, so a page with 6 rooms does not cost 12 extra profile reads. */
 const PLAN_CACHE_TTL_MS = 60_000;
@@ -76,6 +76,8 @@ interface ImageRow {
 
 interface ProfileRow {
   plan: string | null;
+  subscription_product_id?: string | null;
+  subscription_expires_at?: string | null;
   agent_name?: string | null;
   license_number?: string | null;
   phone?: string | null;
@@ -175,7 +177,8 @@ export function roomsFrom(rows: ImageRow[]): Room[] {
     });
 }
 
-const AGENT_SELECT = "plan,agent_name,license_number,phone,brokerage";
+const PLAN_COLS = "plan,subscription_product_id,subscription_expires_at";
+const AGENT_SELECT = `${PLAN_COLS},agent_name,license_number,phone,brokerage`;
 let warnedMissingColumns = false;
 
 /**
@@ -191,14 +194,31 @@ async function loadOwner(admin: Admin, userId: string): Promise<{ agent: AgentCa
       warnedMissingColumns = true;
       console.warn("[ListingPage] profiles has no agent columns yet; showing placeholders (apply 20261119_profile_agent_fields.sql)");
     }
-    ({ data, error } = await admin.from("profiles").select("plan").eq("user_id", userId).maybeSingle());
+    ({ data, error } = await admin.from("profiles").select(PLAN_COLS).eq("user_id", userId).maybeSingle());
   }
   if (error) {
     console.error(`[ListingPage] profile read failed: ${error.message}`);
     return { agent: agentFromProfile(null), plan: null };
   }
   const row = (data ?? null) as ProfileRow | null;
-  return { agent: agentFromProfile(row), plan: row?.plan ?? "free" };
+  return { agent: agentFromProfile(row), plan: effectivePlan(row) };
+}
+
+/**
+ * `profiles.plan` is client-writable (20261015b leaves it unpinned because the
+ * shipped app writes it), so a free user could PATCH plan='pro' and get clean
+ * images. The subscription_* columns ARE pinned by that migration's guard
+ * trigger and are written only by the RevenueCat webhook, so a paid plan counts
+ * only with that proof: a product id and an expiry that has not passed.
+ * Anything else is free (watermarked). (Checker M1.)
+ */
+export function effectivePlan(row: ProfileRow | null, now = Date.now()): string {
+  const plan = (row?.plan ?? "free").toLowerCase();
+  if (!policyForPlan(plan).paid) return "free";
+  if (!row?.subscription_product_id) return "free";
+  const exp = row.subscription_expires_at ? Date.parse(row.subscription_expires_at) : NaN;
+  if (!Number.isFinite(exp) || exp <= now) return "free";
+  return plan;
 }
 
 /** Unknown plan, missing profile or a read error all count as free → watermark. */
@@ -398,6 +418,20 @@ listingPageRouter.get("/demo", (c) => {
   return c.html(renderDemoPage(base, c.req.query("ct")));
 });
 
+// Public, unauthenticated: per-IP budget (page views are cheap, images may cost a watermark render).
+const pageLimiter = new SlidingWindowLimiter(Number(process.env.LISTING_PAGE_PER_IP_PER_MINUTE) || 120, 60_000);
+const imageLimiter = new SlidingWindowLimiter(Number(process.env.LISTING_IMAGE_PER_IP_PER_MINUTE) || 240, 60_000);
+
+listingPageRouter.use("*", async (c, next) => {
+  const isImage = /\/img\//.test(c.req.path);
+  const client = resolveClientIp((n) => c.req.header(n), TRUST_IP_HEADER);
+  if (client.trusted && !(isImage ? imageLimiter : pageLimiter).take(client.ip)) {
+    c.header("Retry-After", "60");
+    return c.text("Too many requests", 429);
+  }
+  await next();
+});
+
 listingPageRouter.get("/:listingId", async (c) => {
   const listingId = c.req.param("listingId").toLowerCase();
   const base = new URL(c.req.url).origin.replace(/^http:\/\/(?!localhost)/, "https://");
@@ -464,34 +498,51 @@ listingPageRouter.get("/:listingId/img/:imageId/:kind", async (c) => {
   const path = kind === "after" ? full?.storage_path : full?.original_path ?? original?.storage_path;
   if (!path) return c.text("Not found", 404);
 
-  // Staged result of a free-plan listing: never hand out the clean bytes.
+  let watermarked = false;
   if (kind === "after") {
     const { data: listing, error: lErr } = await admin.from("listings").select("id,user_id").eq("id", listingId).maybeSingle();
     if (lErr || !listing) return c.text(lErr ? "Unavailable" : "Not found", lErr ? 503 : 404);
-    if (await listingWatermarked(admin, listingId, listing.user_id as string)) {
-      const { data: file, error: dErr } = await admin.storage.from(env.STAGE_OUTPUT_BUCKET).download(path);
-      if (dErr || !file) {
-        console.error(`[ListingPage] download failed ${fingerprint(path)}: ${dErr?.message}`);
-        return c.text("Not found", 404);
-      }
-      const marked = await watermarkJpeg(new Uint8Array(await file.arrayBuffer()));
-      if (!marked) return c.text("Unavailable", 503); // fail closed; /health.watermark says why
-      c.header("Cache-Control", "public, max-age=1800");
-      c.header("Content-Type", "image/jpeg");
-      return c.body(marked.buffer as ArrayBuffer); // watermarkJpeg returns a fresh, unpooled copy
-    }
+    watermarked = await listingWatermarked(admin, listingId, listing.user_id as string);
   }
 
-  const { data: signed, error: signErr } = await admin.storage
-    .from(env.STAGE_OUTPUT_BUCKET)
-    .createSignedUrl(path, SIGNED_URL_TTL_S);
-  if (signErr || !signed?.signedUrl) {
-    console.error(`[ListingPage] sign failed ${fingerprint(path)}: ${signErr?.message}`);
+  // Free-plan staged result: serve watermarked bytes from the cache when possible.
+  if (watermarked) {
+    const hit = watermarkCacheGet(path);
+    if (hit) return imageResponse(c, hit);
+  }
+
+  // Every image is streamed through the server rather than redirected to a signed
+  // URL: the URL's path starts with the owner's user id, which is the secret that
+  // makes a listing id derivable (Checker M2).
+  const { data: file, error: dErr } = await admin.storage.from(env.STAGE_OUTPUT_BUCKET).download(path);
+  if (dErr || !file) {
+    console.error(`[ListingPage] download failed ${fingerprint(path)}: ${dErr?.message}`);
     return c.text("Not found", 404);
   }
-  // Shorter than the signed URL's lifetime so a cached redirect never points at an expired URL.
-  c.header("Cache-Control", "public, max-age=1800");
-  return c.redirect(signed.signedUrl, 302);
+  if (file.size > MAX_INPUT_BYTES) {
+    console.error(`[ListingPage] object too large ${fingerprint(path)}: ${file.size}`);
+    return c.text("Unavailable", watermarked ? 503 : 404);
+  }
+  const raw = new Uint8Array(await file.arrayBuffer());
+  if (!watermarked) return imageResponse(c, raw, file.type);
+
+  if (watermarkBusy()) {
+    c.header("Retry-After", "5");
+    return c.text("Busy, retry shortly", 503);
+  }
+  const marked = await watermarkJpeg(raw, path);
+  if (!marked) {
+    c.header("Retry-After", "5");
+    return c.text("Unavailable", 503); // fail closed; /health.watermark says why
+  }
+  return imageResponse(c, marked);
 });
+
+function imageResponse(c: Context, bytes: Uint8Array, type?: string): Response {
+  c.header("Cache-Control", "public, max-age=1800");
+  c.header("Content-Type", type && /^image\/(jpeg|png|webp)$/.test(type) ? type : "image/jpeg");
+  c.header("X-Content-Type-Options", "nosniff");
+  return c.body(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
+}
 
 export { listingPageRouter };

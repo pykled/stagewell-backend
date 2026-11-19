@@ -6,7 +6,7 @@
  * the "Virtually staged" statement, originals next to every staged photo, no lead
  * form / no outbound email, noindex, one structured view log line per GET with no
  * raw listing id or user agent, and watermarked staged images for free-plan listings
- * (originals and paid plans still 302 to the signed URL).
+ * (images are streamed through the server, never redirected to a signed URL).
  */
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import sharp from "sharp";
@@ -62,7 +62,7 @@ const realAdminModule = await import("./lib/supabase-admin");
 mock.module("./lib/supabase-admin", () => ({ ...realAdminModule, getSupabaseAdmin: () => fakeAdmin }));
 
 const { default: server } = await import("./index");
-const { watermarkJpeg } = await import("./lib/watermark");
+const { watermarkJpeg, resetWatermarkState } = await import("./lib/watermark");
 const { resetListingPlanCache } = await import("./routes/listing-page");
 
 /** Body assertions without dumping the whole HTML into the failure output. */
@@ -88,8 +88,10 @@ function setListing(opts: { userId?: string; title?: string; plan?: string; prof
   tables.profiles = (sel) => {
     if (opts.profileError && sel.includes("agent_name")) return { data: null, error: opts.profileError };
     if (opts.profile === null) return { data: null, error: null };
-    if (sel === "plan") return { data: { plan: opts.plan ?? "professional" }, error: null }; // pre-migration shape
-    return { data: { plan: opts.plan ?? "professional", agent_name: "Dillon L.", license_number: "02445378", phone: "(619) 555-0142", brokerage: "Keller Williams", ...(opts.profile ?? {}) }, error: null };
+    const plan = opts.plan ?? "professional";
+    const proof = plan === "free" || plan === "vip" ? {} : { subscription_product_id: `${plan}_monthly`, subscription_expires_at: new Date(Date.now() + 864e5).toISOString() };
+    if (!sel.includes("agent_name")) return { data: { plan, ...proof }, error: null }; // pre-migration shape
+    return { data: { plan, ...proof, agent_name: "Dillon L.", license_number: "02445378", phone: "(619) 555-0142", brokerage: "Keller Williams", ...(opts.profile ?? {}) }, error: null };
   };
   tables.images = (_sel, f) => {
     const lid = f.find((x) => x.col === "listing_id")?.val;
@@ -108,6 +110,7 @@ beforeEach(async () => {
   downloadCalls = [];
   for (const k of Object.keys(tables)) delete tables[k];
   resetListingPlanCache();
+  resetWatermarkState();
   spy = spyOn(console, "log").mockImplementation((...a: unknown[]) => { lines.push(a.map(String).join(" ")); });
   jpegBytes = new Uint8Array(await sharp({ create: { width: 640, height: 480, channels: 3, background: { r: 200, g: 180, b: 160 } } }).jpeg().toBuffer());
 });
@@ -184,15 +187,16 @@ describe("view logging", () => {
 });
 
 describe("images", () => {
-  test("paid plan: staged + original both 302 to the signed URL", async () => {
+  test("paid plan: staged + original are streamed clean (no redirect, no path-bearing URL)", async () => {
     setListing({ plan: "professional" });
     const after = await req(`/l/${LISTING}/img/img1/after`);
-    expect(after.status).toBe(302);
-    expect(after.headers.get("location")).toBe("https://signed.example/u/img1/full.jpg");
+    expect(after.status).toBe(200);
+    expect(after.headers.get("location")).toBeNull();
+    expect(Buffer.from(await after.arrayBuffer()).equals(Buffer.from(jpegBytes))).toBe(true); // clean bytes
     const before = await req(`/l/${LISTING}/img/img1/before`);
-    expect(before.status).toBe(302);
-    expect(before.headers.get("location")).toBe("https://signed.example/u/img1/original.jpg");
-    expect(downloadCalls).toEqual([]);
+    expect(before.status).toBe(200);
+    expect(downloadCalls).toEqual(["u/img1/full.jpg", "u/img1/original.jpg"]);
+    expect(signedCalls).toEqual([]);
   });
 
   test("free plan: staged image is served watermarked (same size, different bytes); the original is untouched", async () => {
@@ -209,8 +213,8 @@ describe("images", () => {
     expect(downloadCalls).toEqual(["u/img1/full.jpg"]);
     expect(signedCalls).toEqual([]);
     const before = await req(`/l/${LISTING}/img/img1/before`);
-    expect(before.status).toBe(302);
-    expect(before.headers.get("location")).toBe("https://signed.example/u/img1/original.jpg");
+    expect(before.status).toBe(200); // originals are the agent's own unstaged photo: served clean
+    expect(downloadCalls).toEqual(["u/img1/full.jpg", "u/img1/original.jpg"]);
   });
 
   test("unknown plan and missing profile are treated as free (fail closed)", async () => {

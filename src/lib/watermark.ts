@@ -26,6 +26,56 @@ const BADGE_WIDTH_FRACTION = 0.22;
 const BADGE_OPACITY = 1;
 const JPEG_QUALITY = 84;
 
+/**
+ * DoS guards (Checker H1). A tiny, highly compressible JPEG can claim 16000x16000
+ * and cost ~2 GB to decode; users can upload arbitrary objects to their own
+ * folder, so everything here is attacker-sized.
+ */
+export const MAX_INPUT_PIXELS = 30_000_000; // ~6500x4600; phones shoot 12 Mpx, staged output is 1K-2K
+export const MAX_INPUT_BYTES = 20 * 1024 * 1024;
+const OPERATION_TIMEOUT_S = 10;
+const MAX_CONCURRENT = 2;
+const CACHE_MAX_BYTES = 64 * 1024 * 1024;
+
+let active = 0;
+const cache = new Map<string, Uint8Array>(); // insertion order = LRU order
+let cacheBytes = 0;
+
+/** Tests only. */
+export function resetWatermarkState(): void {
+  cache.clear();
+  cacheBytes = 0;
+  active = 0;
+}
+
+/** True when `watermarkJpeg` would refuse new work right now (callers answer 503 + Retry-After). */
+export function watermarkBusy(): boolean {
+  return active >= MAX_CONCURRENT;
+}
+
+/** Cached watermarked bytes for `key` (e.g. storage path), refreshed as most-recently-used. */
+export function watermarkCacheGet(key: string): Uint8Array | null {
+  const hit = cache.get(key);
+  if (!hit) return null;
+  cache.delete(key);
+  cache.set(key, hit);
+  return hit;
+}
+
+function watermarkCachePut(key: string, bytes: Uint8Array): void {
+  if (bytes.byteLength > CACHE_MAX_BYTES / 4) return;
+  const prev = cache.get(key);
+  if (prev) cacheBytes -= prev.byteLength;
+  cache.delete(key);
+  cache.set(key, bytes);
+  cacheBytes += bytes.byteLength;
+  for (const k of cache.keys()) {
+    if (cacheBytes <= CACHE_MAX_BYTES) break;
+    cacheBytes -= cache.get(k)!.byteLength;
+    cache.delete(k);
+  }
+}
+
 let sharpFactory: SharpFactory | null | undefined;
 let logoBytes: Uint8Array | null | undefined;
 
@@ -33,6 +83,7 @@ async function loadSharp(): Promise<SharpFactory | null> {
   if (sharpFactory !== undefined) return sharpFactory;
   try {
     sharpFactory = (await import("sharp")).default;
+    sharpFactory.concurrency(MAX_CONCURRENT); // libvips threads per job; keeps one decode from taking every core
   } catch (e) {
     console.error(`[Watermark] sharp unavailable: ${(e as Error).message}`);
     sharpFactory = null;
@@ -106,15 +157,20 @@ async function logoAt(sharp: SharpFactory, logo: Uint8Array, width: number, opac
  * Watermark a staged photo. Returns JPEG bytes with the same dimensions, or
  * `null` when the pipeline is unavailable or the input is not an image.
  */
-export async function watermarkJpeg(input: Uint8Array): Promise<Uint8Array | null> {
+export async function watermarkJpeg(input: Uint8Array, cacheKey?: string): Promise<Uint8Array | null> {
+  if (input.byteLength > MAX_INPUT_BYTES) return null;
+  const cached = cacheKey ? watermarkCacheGet(cacheKey) : null;
+  if (cached) return cached;
   const [sharp, logo] = await Promise.all([loadSharp(), loadLogo()]);
   if (!sharp || !logo) return null;
+  if (active >= MAX_CONCURRENT) return null;
+  active++;
   try {
-    const base = sharp(input, { failOn: "error" }).rotate(); // honour EXIF orientation once, then strip it
+    const base = sharp(input, { failOn: "error", limitInputPixels: MAX_INPUT_PIXELS }).rotate().timeout({ seconds: OPERATION_TIMEOUT_S });
     const meta = await base.metadata();
     const w = meta.width ?? 0;
     const h = meta.height ?? 0;
-    if (!w || !h) return null;
+    if (!w || !h || w * h > MAX_INPUT_PIXELS) return null;
 
     const tileW = w * TILE_WIDTH_FRACTION;
     const [tile, badge] = await Promise.all([
@@ -130,9 +186,13 @@ export async function watermarkJpeg(input: Uint8Array): Promise<Uint8Array | nul
       ])
       .jpeg({ quality: JPEG_QUALITY, mozjpeg: true })
       .toBuffer();
-    return new Uint8Array(out);
+    const bytes = new Uint8Array(out);
+    if (cacheKey) watermarkCachePut(cacheKey, bytes);
+    return bytes;
   } catch (e) {
     console.error(`[Watermark] failed: ${(e as Error).message}`);
     return null;
+  } finally {
+    active--;
   }
 }
