@@ -80,6 +80,8 @@ import {
 import { readImageDimensions } from "../lib/image-dims";
 import { SlidingWindowLimiter, InflightLimiter, IpHeaderReporter, resolveClientIp, type TrustIpHeader } from "../lib/ratelimit";
 import { fingerprint } from "../lib/redact";
+import { policyForPlan, effectivePlan, type PlanRow } from "../lib/plan";
+import { watermarkJpeg } from "../lib/watermark";
 
 const num = (v: string, fallback: number) => {
   const n = Number(v);
@@ -233,17 +235,69 @@ export const TRUST_IP_HEADER: TrustIpHeader = env.TRUST_IP_HEADER;
 const ipHeaderReporter = new IpHeaderReporter(Date.now, HOUR, (l) => console.log(l), TRUST_IP_HEADER);
 
 // ─── Plan policy (allowlist: anything unknown is treated as free) ────────────
-const PAID_PLANS = new Set(["professional", "scale", "unlimited", "starter", "pro", "brokerage"]);
+// Lives in lib/plan.ts so the share page and this route use one paid check.
+export { policyForPlan };
+/** Columns the paid check needs: `plan` is client-writable, the subscription_* pair is webhook-only. */
+export const PROFILE_POLICY_COLS = "plan,subscription_product_id,subscription_expires_at";
 
-export function policyForPlan(plan: string): { watermark: boolean; size: ImageSize; paid: boolean } {
-  const paid = PAID_PLANS.has(plan);
-  // GEMINI_PAID_IMAGE_SIZE is schema-restricted to 1K|2K; the runtime check keeps 4K out even if the schema changes.
-  const paidSize: ImageSize = isImageSize(env.GEMINI_PAID_IMAGE_SIZE) ? env.GEMINI_PAID_IMAGE_SIZE : "1K";
+// ─── Cost + generation rows ──────────────────────────────────────────────────
+/**
+ * Estimated provider cost of ONE successful image, in whole cents, from the
+ * same per-image defaults the daily cost ceiling uses (GEMINI_COST_USD_1K/2K).
+ * Whole cents because the live column type is unverified: a fractional value
+ * would make PostgREST reject the whole update. The rounding error (<0.5c/img)
+ * is smaller than the estimate's own uncertainty.
+ */
+export function generationCostCents(size: ImageSize): number {
+  const c = Math.round(geminiGuard.costFor(size) * 100);
+  return Number.isFinite(c) && c >= 0 ? c : 0;
+}
+
+export function successRow(a: { latencyMs: number; size: ImageSize; options: Record<string, unknown>; attempts: number; storageError: string | null }) {
   return {
-    paid,
-    watermark: !paid,
-    size: paid ? paidSize : "1K",
+    status: "succeeded" as const,
+    latency_ms: a.latencyMs,
+    output_size: a.size,
+    cost_cents: generationCostCents(a.size),
+    options: { ...a.options, attempts: a.attempts } as Record<string, unknown>,
+    error: a.storageError,
   };
+}
+
+/** A refunded generation returned the credit and billed no image: cost 0. */
+export function refundedRow(a: { code: string; latencyMs: number; options: Record<string, unknown>; attempts: number | undefined }) {
+  return {
+    status: "refunded" as const,
+    error: `${a.code}`.slice(0, 200),
+    latency_ms: a.latencyMs,
+    cost_cents: 0,
+    options: { ...a.options, attempts: a.attempts } as Record<string, unknown>,
+  };
+}
+
+// ─── Server-side watermark at stage time (free tier) ─────────────────────────
+/**
+ * Free-tier result bytes for the response. Uses the share page's helper
+ * (lib/watermark.ts). Fail closed to the PRE-EXISTING behaviour: when the helper
+ * is unavailable, busy, or throws, the clean bytes go out with `applied: false`
+ * and `watermark: true`, so the app still marks on device exactly as 1.0.18 did.
+ * The stored (storage) copy stays clean; the share page marks it on read.
+ */
+export async function watermarkForResponse(
+  bytes: Uint8Array,
+  mimeType: string,
+  watermark: boolean,
+  wm: (b: Uint8Array) => Promise<Uint8Array | null> = (b) => watermarkJpeg(b),
+): Promise<{ base64: string; mimeType: string; applied: boolean }> {
+  const clean = { base64: Buffer.from(bytes).toString("base64"), mimeType, applied: false };
+  if (!watermark) return clean;
+  try {
+    const out = await wm(bytes);
+    if (!out) return clean;
+    return { base64: Buffer.from(out).toString("base64"), mimeType: "image/jpeg", applied: true };
+  } catch {
+    return clean;
+  }
 }
 
 // ─── Spend-guard seeding from the generations table (once per UTC day) ────────
@@ -543,14 +597,15 @@ stageRouter.post("/", async (c) => {
     // ── 7. Plan / policy (a DB error here must not charge or downgrade) ────
     const { data: profile, error: profileErr } = await admin
       .from("profiles")
-      .select("plan")
+      .select(PROFILE_POLICY_COLS)
       .eq("user_id", user.id)
       .maybeSingle();
     if (profileErr) {
       console.error(`[Stage] profile read failed user=${user.id}: ${profileErr.message}`);
       return c.json({ error: "server_error", message: "Could not load your plan. Please try again." }, 500);
     }
-    const plan = ((profile?.plan as string | null) ?? "free").toLowerCase();
+    // Paid only with webhook-owned subscription proof; profiles.plan alone never unlocks clean output.
+    const plan = effectivePlan((profile as PlanRow | null) ?? null);
     const policy = policyForPlan(plan);
 
     // ── 7b. Daily refund cap, plan-aware (Checker MED-B / LOW-A) ────────────
@@ -581,11 +636,13 @@ stageRouter.post("/", async (c) => {
         releaseReplaySlot(user.id);
         const s = replay.stored;
         console.log(`[Stage] replay user=${user.id} req=${requestId} image=${s.imageId}`);
+        const wmReplay = await watermarkForResponse(Buffer.from(s.base64, "base64"), s.mimeType, policy.watermark);
         return c.json({
           request_id: requestId,
           image_id: s.imageId,
-          image_base64: s.base64,
-          mime_type: s.mimeType,
+          image_base64: wmReplay.base64,
+          mime_type: wmReplay.mimeType,
+          watermark_applied: wmReplay.applied,
           size: policy.size,
           watermark: policy.watermark,
           plan,
@@ -599,11 +656,13 @@ stageRouter.post("/", async (c) => {
       if (replay.legacy) {
         releaseReplaySlot(user.id);
         console.log(`[Stage] legacy replay user=${user.id} req=${requestId}`);
+        const wmLegacy = await watermarkForResponse(Buffer.from(replay.legacy.base64, "base64"), replay.legacy.mimeType, policy.watermark);
         return c.json({
           request_id: requestId,
           image_id: imageId,
-          image_base64: replay.legacy.base64,
-          mime_type: replay.legacy.mimeType,
+          image_base64: wmLegacy.base64,
+          mime_type: wmLegacy.mimeType,
+          watermark_applied: wmLegacy.applied,
           size: policy.size,
           watermark: policy.watermark,
           plan,
@@ -704,12 +763,7 @@ stageRouter.post("/", async (c) => {
       if (generationId) {
         await admin
           .from("generations")
-          .update({
-            status: "refunded",
-            error: `${gerr.code}`.slice(0, 200),
-            latency_ms: Date.now() - startedAt,
-            options: { ...genOptions, attempts: gerr.attempts },
-          })
+          .update(refundedRow({ code: gerr.code, latencyMs: Date.now() - startedAt, options: genOptions, attempts: gerr.attempts }))
           .eq("id", generationId);
       }
 
@@ -763,24 +817,32 @@ stageRouter.post("/", async (c) => {
 
     const latencyMs = Date.now() - startedAt;
     if (generationId) {
-      await admin
-        .from("generations")
-        .update({
-          status: "succeeded",
-          latency_ms: latencyMs,
-          output_size: result.sizeRequested,
-          options: { ...genOptions, attempts: result.attempts },
-          error: persisted.status === "ready" ? null : `storage:${persisted.error}`.slice(0, 200),
-        })
-        .eq("id", generationId);
+      const row = successRow({
+        latencyMs,
+        size: result.sizeRequested,
+        options: genOptions,
+        attempts: result.attempts,
+        storageError: persisted.status === "ready" ? null : `storage:${persisted.error}`.slice(0, 200),
+      });
+      let { error: updErr } = await admin.from("generations").update(row).eq("id", generationId);
+      if (updErr) {
+        // If cost_cents is what the column rejects, never leave the row 'running': retry without it.
+        const { cost_cents: _omit, ...rest } = row;
+        console.warn(`[Stage] generations success update failed with cost_cents (${updErr.message}); retrying without it`);
+        ({ error: updErr } = await admin.from("generations").update(rest).eq("id", generationId));
+        if (updErr) console.warn(`[Stage] generations success update failed user=${user.id} req=${requestId}: ${updErr.message}`);
+      }
     }
     console.log(`[Stage] ok user=${user.id} req=${requestId} image=${imageId} plan=${plan} size=${result.sizeRequested} attempts=${result.attempts} watermark=${policy.watermark} storage=${persisted.status} gemini_ms=${result.latencyMs} total_ms=${latencyMs}`);
 
+    // Free tier: the response carries watermarked bytes (storage keeps the clean copy for the share page).
+    const wm = await watermarkForResponse(afterBuf, afterMime, policy.watermark);
     return c.json({
       request_id: requestId,
       image_id: imageId,
-      image_base64: result.imageBase64,
-      mime_type: result.mimeType,
+      image_base64: wm.applied ? wm.base64 : result.imageBase64,
+      mime_type: wm.applied ? wm.mimeType : result.mimeType,
+      watermark_applied: wm.applied,
       size: result.sizeRequested,
       watermark: policy.watermark,
       plan,
