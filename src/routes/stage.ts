@@ -76,6 +76,7 @@ import {
   isImageSize,
   GeminiError,
   type ImageSize,
+  type GeminiUsage,
 } from "../lib/gemini";
 import { readImageDimensions } from "../lib/image-dims";
 import { SlidingWindowLimiter, InflightLimiter, IpHeaderReporter, resolveClientIp, type TrustIpHeader } from "../lib/ratelimit";
@@ -253,13 +254,50 @@ export function generationCostCents(size: ImageSize): number {
   return Number.isFinite(c) && c >= 0 ? c : 0;
 }
 
-export function successRow(a: { latencyMs: number; size: ImageSize; options: Record<string, unknown>; attempts: number; storageError: string | null }) {
+/** USD per million tokens, from GEMINI_PRICE_INPUT_USD_PER_M / GEMINI_PRICE_OUTPUT_USD_PER_M. */
+export interface TokenPrices { inputUsdPerM: number; outputUsdPerM: number }
+
+/** Both prices must be configured (positive numbers) for usage-based cost; otherwise null → size estimate. */
+export function tokenPricesFromEnv(e: { GEMINI_PRICE_INPUT_USD_PER_M?: string; GEMINI_PRICE_OUTPUT_USD_PER_M?: string } = env): TokenPrices | null {
+  const i = Number(e.GEMINI_PRICE_INPUT_USD_PER_M);
+  const o = Number(e.GEMINI_PRICE_OUTPUT_USD_PER_M);
+  if (!Number.isFinite(i) || !Number.isFinite(o) || i < 0 || o <= 0) return null;
+  return { inputUsdPerM: i, outputUsdPerM: o };
+}
+
+/**
+ * 1.0.20 (§4.4): real cost of ONE generation from Gemini's usageMetadata token counts
+ * when the per-token prices are configured; the per-image estimate above otherwise.
+ * Whole cents (same column constraint). Counts that are not finite non-negative
+ * numbers are treated as 0, so a malformed usage block never yields NaN.
+ */
+export function costCentsFromUsage(usage: GeminiUsage | undefined, size: ImageSize, prices: TokenPrices | null): number {
+  if (!usage || !prices) return generationCostCents(size);
+  const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0);
+  const prompt = n(usage.promptTokenCount);
+  const output = n(usage.candidatesTokenCount);
+  // A usage block with no usable counts says nothing about cost: keep the size estimate.
+  if (prompt === 0 && output === 0) return generationCostCents(size);
+  const c = Math.round(((prompt * prices.inputUsdPerM + output * prices.outputUsdPerM) / 1_000_000) * 100);
+  return Number.isFinite(c) && c >= 0 ? c : generationCostCents(size);
+}
+
+export function successRow(a: {
+  latencyMs: number; size: ImageSize; options: Record<string, unknown>; attempts: number; storageError: string | null;
+  usage?: GeminiUsage; prices?: TokenPrices | null;
+}) {
+  const prices = a.prices === undefined ? tokenPricesFromEnv() : a.prices;
+  const options: Record<string, unknown> = { ...a.options, attempts: a.attempts };
+  if (a.usage) {
+    options.usage = { prompt_tokens: a.usage.promptTokenCount ?? 0, output_tokens: a.usage.candidatesTokenCount ?? 0, total_tokens: a.usage.totalTokenCount ?? 0 };
+    options.cost_basis = prices ? "usage" : "size_estimate";
+  }
   return {
     status: "succeeded" as const,
     latency_ms: a.latencyMs,
     output_size: a.size,
-    cost_cents: generationCostCents(a.size),
-    options: { ...a.options, attempts: a.attempts } as Record<string, unknown>,
+    cost_cents: costCentsFromUsage(a.usage, a.size, prices),
+    options,
     error: a.storageError,
   };
 }
@@ -823,6 +861,7 @@ stageRouter.post("/", async (c) => {
         options: genOptions,
         attempts: result.attempts,
         storageError: persisted.status === "ready" ? null : `storage:${persisted.error}`.slice(0, 200),
+        usage: result.usage,
       });
       let { error: updErr } = await admin.from("generations").update(row).eq("id", generationId);
       if (updErr) {

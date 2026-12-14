@@ -178,6 +178,13 @@ export class GeminiError extends Error {
   }
 }
 
+/** Token counts Gemini reports per call (`usageMetadata`). Only what cost accounting needs. */
+export interface GeminiUsage {
+  promptTokenCount?: number;
+  candidatesTokenCount?: number;
+  totalTokenCount?: number;
+}
+
 export interface GeminiImageResult {
   imageBase64: string;
   mimeType: string;
@@ -187,6 +194,8 @@ export interface GeminiImageResult {
   sizeRequested: ImageSize;
   /** HTTP attempts actually made. */
   attempts: number;
+  /** usageMetadata of the successful attempt, when Gemini sent one (1.0.20: real cost per generation). */
+  usage?: GeminiUsage;
 }
 
 interface GeminiResponse {
@@ -196,6 +205,18 @@ interface GeminiResponse {
     finishReason?: string;
     content?: { parts?: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> };
   }>;
+  usageMetadata?: GeminiUsage;
+}
+
+/** Keep only finite, non-negative integer counts; anything else is dropped (never NaN on a row). */
+export function pickUsage(raw: unknown): GeminiUsage | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const out: GeminiUsage = {};
+  for (const k of ["promptTokenCount", "candidatesTokenCount", "totalTokenCount"] as const) {
+    const v = (raw as Record<string, unknown>)[k];
+    if (typeof v === "number" && Number.isFinite(v) && v >= 0) out[k] = Math.floor(v);
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -447,6 +468,7 @@ export async function generateStagedImage(
       latencyMs: Date.now() - started,
       sizeRequested,
       attempts: attemptsMade,
+      usage: pickUsage(data.usageMetadata),
     };
   }
 

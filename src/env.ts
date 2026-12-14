@@ -106,6 +106,21 @@ const envSchema = z.object({
   DISCORD_STAGEWELL_CHANNEL_ID: z.string().regex(/^\d+$/).catch("1475367779896131797"),
   /** Smartlead must call /api/smartlead/reply?secret=<value>. Required in production. */
   SMARTLEAD_WEBHOOK_SECRET: z.string().optional(),
+
+  // 1.0.20 subscription pricing (docs/SUBSCRIPTION_OFFER_STRATEGY_2026-12-14.md §4.4)
+  /** Railway cron → POST /api/cron/* must send this in `x-cron-secret` (or Authorization). Required in production. */
+  CRON_SECRET: z.string().optional(),
+  /** Resend API key for the §17602 pre-renewal notice. Unset → notices are queued, never sent. */
+  RESEND_API_KEY: z.string().optional(),
+  /** Verified sender for Resend, e.g. "Stagewell <hello@…>". Unset → notices are queued. */
+  NOTICE_FROM_EMAIL: z.string().min(3).optional(),
+  /**
+   * Gemini token prices (USD per million tokens) for the model in GEMINI_MODEL, from the
+   * Google pricing page. Both set → generations.cost_cents comes from usageMetadata;
+   * either unset → the per-image GEMINI_COST_USD_* estimate (token counts still recorded).
+   */
+  GEMINI_PRICE_INPUT_USD_PER_M: z.string().regex(/^\d+(\.\d+)?$/).optional().catch(undefined),
+  GEMINI_PRICE_OUTPUT_USD_PER_M: z.string().regex(/^\d+(\.\d+)?$/).optional().catch(undefined),
 });
 
 export type Env = z.infer<typeof envSchema>;
@@ -119,6 +134,8 @@ export const SECRET_ENV_NAMES = [
   "DISCORD_ALERT_WEBHOOK_URL",
   "DISCORD_BOT_TOKEN",
   "SMARTLEAD_WEBHOOK_SECRET",
+  "CRON_SECRET",
+  "RESEND_API_KEY",
 ] as const;
 
 export interface EnvAuditFinding {

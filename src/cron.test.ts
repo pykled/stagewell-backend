@@ -36,7 +36,7 @@ function col(row: Row, key: string): unknown {
 }
 
 class FakeDb {
-  tables: Record<string, Row[]> = { profiles: [], webhook_events: [], credit_ledger: [], notices: [] };
+  tables: { profiles: Row[]; webhook_events: Row[]; credit_ledger: Row[]; notices: Row[] } = { profiles: [], webhook_events: [], credit_ledger: [], notices: [] };
   rpcs: Array<{ name: string; args: Row }> = [];
   rpcResult: Record<string, (args: Row) => unknown> = {};
   users: Record<string, { email: string | null } | null> = {};
@@ -79,8 +79,9 @@ class Query {
   filter(k: string, opr: string, v: unknown) { if (opr !== "eq") throw new Error("fake: only eq"); return this.eq(k, v); }
   order(k: string, o: { ascending?: boolean } = {}) { this.orderKey = { k, asc: o.ascending !== false }; return this; }
   limit(n: number) { this.lim = n; return this; }
+  private get t(): Row[] { return ((this.db.tables as unknown as Record<string, Row[]>)[this.table] ??= []); }
   private rows() {
-    let out = (this.db.tables[this.table] ?? []).filter((r) => this.filters.every((f) => f(r)));
+    let out = this.t.filter((r) => this.filters.every((f) => f(r)));
     if (this.orderKey) {
       const { k, asc } = this.orderKey;
       out = [...out].sort((a, b) => (String(col(a, k)) < String(col(b, k)) ? -1 : 1) * (asc ? 1 : -1));
@@ -92,7 +93,7 @@ class Query {
   then(resolve: (v: unknown) => void) { resolve(this.exec()); }
   private exec() {
     if (this.op === "insert") {
-      const t = (this.db.tables[this.table] ??= []);
+      const t = this.t;
       for (const row of this.rowsIn) {
         if (this.table === "notices" && t.some((r) => r.request_id === row.request_id)) return { error: { code: "23505", message: "duplicate key" } };
         t.push({ id: this.db.nextId++, created_at: new Date().toISOString(), ...row });
@@ -272,7 +273,7 @@ describe("POST /api/cron/monthly-grants", () => {
   });
 
   test("index 11 is the last cron grant; at 12 months the RENEWAL webhook re-anchors (no cron grant)", async () => {
-    annualProfile({ subscription_expires_at: iso(nowMs + 30 * DAY) });
+    annualProfile({ subscription_expires_at: iso(nowMs + 60 * DAY) }); // still inside the paid year (billing grace) on both dates below
     annualPurchase(Date.UTC(2026, 1, 15, 9)); // 2026-02-15 → 11 months before 2027-01-15
     let r = await post("monthly-grants");
     expect(db.rpcs.at(-1)?.args.p_event_id).toBe("annual:evt_annual_1:11");
@@ -473,7 +474,8 @@ describe("intro renewal notice text", () => {
     const m = buildIntroRenewalNotice({ renewsAt: new Date(Date.UTC(2027, 0, 15, 18)), bankedCredits: 41, now });
     expect(m.subject).toBe("Your Stagewell intro month ends on Friday");
     expect(m.text).toContain("After that it's $19/month, with 50 new stagings and your 41 banked ones.");
-    expect(m.text).toContain("switch to annual ($119.99/year, saves $109)");
+    // 12 × $19 − $119.99 = $108.01 → "$108" (the strategy doc's "$109" was a rounding slip; the copy must not overstate the saving)
+    expect(m.text).toContain("switch to annual ($119.99/year, saves $108)");
     expect(m.text).toContain("Settings › Apple Account › Subscriptions");
     expect(m.text).toContain("§17602");
     expect(m.html).toContain("<p>Your Stagewell intro month ends on Friday.</p>");

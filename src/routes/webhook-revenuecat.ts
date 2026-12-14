@@ -103,27 +103,32 @@ const TIER_RANK: Record<string, number> = {
 };
 
 /**
- * Bank cap per tier = the most credits a plan can ever hold (2 × its monthly
+ * Bank cap per tier = the most credits a plan can ever hold (3 × its monthly
  * allowance), used as the downgrade clamp. Mirrors server_grant_subscription_credits
- * in app/supabase/migrations/20261119_honest_rollover.sql (1.0.19 honest rollover):
- *   professional ("Pro")        30 / month, banks to  60
- *   scale        (legacy name) 100 / month, banks to 200
- *   unlimited    ("Brokerage") 400 / month, banks to 800 — the daily-reset model is gone
- *   free                         3 lifetime
+ * in app/supabase/migrations/20261220_pricing_v3.sql (1.0.20 subscription-only pricing):
+ *   professional ("Pro", monthly AND annual)  50 / month, banks to  150
+ *   scale        (Settings only)             150 / month, banks to  450
+ *   unlimited    ("Brokerage", Settings only) 500 / month, banks to 1500
+ *   free                                       5 lifetime (new accounts; existing keep 3)
  * Pack credits sit outside the cap; the SQL clamps floor at cap + lifetime packs.
  */
 export const TIER_CAP: Record<string, number> = {
-  free:         3,
-  professional: 60,
-  scale:        200,
-  unlimited:    800,
+  free:         5,
+  professional: 150,
+  scale:        450,
+  unlimited:    1500,
 };
 
-/** Subscription product ids (App Store Connect / RC offering stagewell_v2). */
+/** The two Pro SKUs (App Store Connect). The annual one is new in 1.0.20, same subscription group and level. */
+export const PRO_MONTHLY_PRODUCT_ID = "professional_monthly_19";
+export const PRO_ANNUAL_PRODUCT_ID  = "professional_annual_119";
+
+/** Subscription product ids (App Store Connect / RC offerings stagewell_v2 + stagewell_v3). */
 const PRODUCT_TIER: Record<string, Tier> = {
-  professional_monthly_19: "professional",
-  scale_monthly_39:        "scale",
-  unlimited_monthly_99:    "unlimited",
+  [PRO_MONTHLY_PRODUCT_ID]: "professional",
+  [PRO_ANNUAL_PRODUCT_ID]:  "professional",
+  scale_monthly_39:         "scale",
+  unlimited_monthly_99:     "unlimited",
 };
 
 /**
@@ -623,12 +628,16 @@ async function processEvent(
     if (profileErr) throw fail("update_profile", profileErr);
 
     // Grant credits for this period (idempotent via server_grant_subscription_credits).
-    // Uses the same request_id keys as the client so whichever side runs first wins.
+    // An INTRO period ($4.99 first month, 1.0.20) is a paid period like any NORMAL one and
+    // grants the same allowance under the same key; the annual SKU's first 50 also land here
+    // (months 2..12 come from POST /api/cron/monthly-grants). period_type is logged so the
+    // first-4-weeks check (strategy §5) can count INTRO purchases from the log alone.
     const { data: grantData, error: grantErr } = await supabase.rpc("server_grant_subscription_credits", {
       p_user_id: userId, p_plan: tier, p_event_id: eventId,
     });
     if (grantErr) throw fail("grant_subscription_credits", grantErr);
-    log("info", "credits", { ...ctx, tier, prev: prevTier, granted: (grantData as { granted?: boolean } | null)?.granted ?? null });
+    const period = typeof event.period_type === "string" ? event.period_type.slice(0, 20) : null;
+    log("info", "credits", { ...ctx, tier, prev: prevTier, period, product: productId?.slice(0, 40) ?? null, granted: (grantData as { granted?: boolean } | null)?.granted ?? null });
 
     // Effective downgrade clamp (e.g. Scale→Professional on RENEWAL) to the lower
     // plan's bank cap; banked credits up to that cap survive. CANCELLATION only

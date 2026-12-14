@@ -9,6 +9,7 @@ import { listingPageRouter } from "./routes/listing-page";
 import { renderDemoPage, serveDemoImage, serveDemoFont } from "./routes/demo-page";
 import { demoGoRouter, logDemoView } from "./routes/demo-events";
 import { smartleadRouter } from "./routes/webhook-smartlead";
+import { cronRouter } from "./routes/cron";
 import { geminiGuard } from "./lib/gemini";
 import { watermarkStatus } from "./lib/watermark";
 import { getSupabaseAdmin } from "./lib/supabase-admin";
@@ -65,7 +66,7 @@ app.get("/health", async (c) => {
   const g = geminiGuard.snapshot();
   return c.json({
     status: "ok",
-    build: "listing-page+smartlead+demo+sec-hardening+share-page+cents-wm",
+    build: "listing-page+smartlead+demo+sec-hardening+share-page+cents-wm+pricing-v3",
     staging: stagingState(g.tripped, Boolean(env.GEMINI_API_KEY), Boolean(getSupabaseAdmin())),
     watermark: await watermarkStatus(),
   });
@@ -75,6 +76,7 @@ app.get("/health", async (c) => {
 app.route("/api/webhooks/revenuecat", revenuecatWebhookRouter);
 app.route("/api/stage", stageRouter);
 app.route("/api/smartlead", smartleadRouter); // POST /api/smartlead/reply
+app.route("/api/cron", cronRouter); // POST /api/cron/monthly-grants, /api/cron/renewal-notices (Railway cron, x-cron-secret)
 app.get("/demo", async (c) => {
   const base = new URL(c.req.url).origin.replace(/^http:\/\/(?!localhost)/, "https://");
   logDemoView(c, "/demo");
