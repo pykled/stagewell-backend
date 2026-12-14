@@ -41,6 +41,7 @@ class FakeDb {
   rpcResult: Record<string, (args: Row) => unknown> = {};
   users: Record<string, { email: string | null } | null> = {};
   nextId = 1;
+  failUpdate: ((table: string, patch: Row) => boolean) | null = null;
   client(): SupabaseClient {
     const db = this;
     return {
@@ -100,7 +101,11 @@ class Query {
       }
       return { error: null };
     }
-    if (this.op === "update") { for (const r of this.rows()) Object.assign(r, this.patch); return { error: null }; }
+    if (this.op === "update") {
+      if (this.db.failUpdate?.(this.table, this.patch)) return { error: { code: "08006", message: "connection lost" } };
+      for (const r of this.rows()) Object.assign(r, this.patch);
+      return { error: null };
+    }
     return { data: this.rows(), error: null };
   }
 }
@@ -455,6 +460,34 @@ describe("POST /api/cron/renewal-notices", () => {
     expect(r.body).toMatchObject({ queued: 1 });
     expect(db.tables.notices[0]).toMatchObject({ status: "queued", channel: "manual" });
     expect(db.tables.notices[0]!.meta.reason).toBe("no_email");
+  });
+
+  // Checker M1 (backend round 1): the status write was never checked, so a failed write re-sent the email.
+  test("M1: a failed 'sent' write is detected, the user is not emailed again, and the run surfaces it", async () => {
+    introPurchase(nowMs + 3.5 * DAY);
+    db.failUpdate = (t, patch) => t === "notices" && patch.status === "sent";
+    const r1 = await post("renewal-notices");
+    expect(sent.length).toBe(1);
+    expect(r1.body).toMatchObject({ sent: 1, mark_errors: 1 });
+    expect(alerts.join("\n")).toMatch(/could not be marked sent/);
+    expect(logged.join("\n")).toContain("notice_mark_failed");
+    db.failUpdate = null;
+    nowMs += DAY / 4;
+    const r2 = await post("renewal-notices");
+    expect(sent.length).toBe(1); // still one email
+    expect(r2.body).toMatchObject({ sent: 0 });
+    expect((r2.body.skipped as Row).send_unconfirmed).toBe(1);
+  });
+
+  test("M1: if the pre-send claim write fails, nothing is emailed", async () => {
+    introPurchase(nowMs + 3.5 * DAY);
+    db.failUpdate = (t) => t === "notices";
+    const r1 = await post("renewal-notices");
+    expect(sent.length).toBe(0);
+    expect(r1.body).toMatchObject({ sent: 0, mark_errors: 1 });
+    db.failUpdate = null;
+    await post("renewal-notices");
+    expect(sent.length).toBe(1);
   });
 
   test("?dry=1 sends nothing and writes nothing", async () => {
