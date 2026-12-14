@@ -187,6 +187,7 @@ describe("helpers", () => {
     expect(tierFromProductId("professional_monthly_19")).toBe("professional");
     expect(tierFromProductId("scale_monthly_39")).toBe("scale");
     expect(tierFromProductId("unlimited_monthly_99")).toBe("unlimited");
+    expect(tierFromProductId("professional_annual_119")).toBe("professional"); // 1.0.20 annual Pro, same tier
     expect(tierFromProductId("credits_10")).toBeNull();
     expect(tierFromProductId("something_else")).toBeNull();
     expect(tierFromProductId(null)).toBeNull();
@@ -198,10 +199,10 @@ describe("helpers", () => {
     expect(packCreditsFromProductId("credits_pack_20")).toBe(20);
     expect(packCreditsFromProductId("credits_999")).toBeNull();
   });
-  test("TIER_CAP is the rollover bank cap (2 × monthly) and free is 3 lifetime", () => {
-    // Must mirror server_grant_subscription_credits in 20261119_honest_rollover.sql:
-    // professional 30/60, scale 100/200, unlimited ("Brokerage") 400/800. No tier is uncapped.
-    expect(TIER_CAP).toEqual({ free: 3, professional: 60, scale: 200, unlimited: 800 });
+  test("TIER_CAP is the bank cap (3 × monthly) and free is 5 lifetime (1.0.20 pricing v3)", () => {
+    // Must mirror server_grant_subscription_credits in 20261220_pricing_v3.sql:
+    // professional 50/150, scale 150/450, unlimited ("Brokerage") 500/1500, free 5. No tier is uncapped.
+    expect(TIER_CAP).toEqual({ free: 5, professional: 150, scale: 450, unlimited: 1500 });
     for (const v of Object.values(TIER_CAP)) expect(typeof v).toBe("number");
   });
   test("authorized accepts raw and Bearer, rejects everything else", () => {
@@ -296,29 +297,74 @@ describe("subscription lifecycle", () => {
     expect(db.event(e.id)!.error).toBeNull();
   });
 
-  // 1.0.19 honest rollover: a downgrade clamps to the lower plan's BANK cap
-  // (2 × monthly: 60 / 200 / 800), never to the old top-up target, so banked
+  // Honest rollover: a downgrade clamps to the lower plan's BANK cap
+  // (1.0.20: 3 × monthly = 150 / 450 / 1500), never to a top-up target, so banked
   // credits survive a downgrade up to what the new plan could ever hold.
-  test("RENEWAL downgrade Scale→Professional clamps to the 60-credit bank cap", async () => {
+  test("RENEWAL downgrade Scale→Professional clamps to the 150-credit bank cap", async () => {
     seedProfile({ plan: "scale", subscription_expires_at: new Date(Date.now() - DAY).toISOString() });
     const e = ev({ type: "RENEWAL" });
     await post(e);
     expect(db.profile(USER)!.plan).toBe("professional");
     expect(db.rpcs.map((x) => x.name)).toEqual(["server_grant_subscription_credits", "clamp_credits_to_cap"]);
-    expect(db.rpcs[1]?.args).toEqual({ p_user_id: USER, p_cap: 60, p_request_id: `downgrade_clamp:${e.id}` });
+    expect(db.rpcs[1]?.args).toEqual({ p_user_id: USER, p_cap: 150, p_request_id: `downgrade_clamp:${e.id}` });
   });
 
-  test("RENEWAL downgrade Unlimited→Professional clamps to 60, Unlimited→Scale to 200", async () => {
+  test("RENEWAL downgrade Unlimited→Professional clamps to 150, Unlimited→Scale to 450", async () => {
     seedProfile({ plan: "unlimited", subscription_expires_at: new Date(Date.now() - DAY).toISOString() });
     const e1 = ev({ type: "RENEWAL", product_id: "professional_monthly_19" });
     await post(e1);
-    expect(db.rpcs.at(-1)?.args).toEqual({ p_user_id: USER, p_cap: 60, p_request_id: `downgrade_clamp:${e1.id}` });
+    expect(db.rpcs.at(-1)?.args).toEqual({ p_user_id: USER, p_cap: 150, p_request_id: `downgrade_clamp:${e1.id}` });
 
     db.tables.profiles = [];
     seedProfile({ plan: "unlimited", subscription_expires_at: new Date(Date.now() - DAY).toISOString() });
     const e2 = ev({ type: "RENEWAL", product_id: "scale_monthly_39" });
     await post(e2);
-    expect(db.rpcs.at(-1)?.args).toEqual({ p_user_id: USER, p_cap: 200, p_request_id: `downgrade_clamp:${e2.id}` });
+    expect(db.rpcs.at(-1)?.args).toEqual({ p_user_id: USER, p_cap: 450, p_request_id: `downgrade_clamp:${e2.id}` });
+  });
+
+  // 1.0.20 subscription-only pricing (docs/SUBSCRIPTION_OFFER_STRATEGY_2026-12-14.md §4.2 item 5, §4.4)
+  test("an INTRO-period INITIAL_PURCHASE ($4.99 first month) grants exactly like NORMAL: one grant RPC, same key", async () => {
+    seedProfile();
+    const e = ev({ period_type: "INTRO" });
+    const r = await post(e);
+    expect(r).toEqual({ status: 200, body: { ok: true, outcome: "active" } });
+    expect(db.profile(USER)!.plan).toBe("professional");
+    expect(db.rpcs).toEqual([{ name: "server_grant_subscription_credits", args: { p_user_id: USER, p_plan: "professional", p_event_id: e.id } }]);
+    expect(logged.join("\n")).toContain('"period":"INTRO"');
+  });
+
+  test("annual Pro INITIAL_PURCHASE: plan professional, product professional_annual_119, one grant (the cron does months 2..12)", async () => {
+    seedProfile();
+    const e = ev({ product_id: "professional_annual_119", expiration_at_ms: Date.now() + 365 * DAY });
+    expect((await post(e)).body.outcome).toBe("active");
+    const p = db.profile(USER)!;
+    expect(p.plan).toBe("professional");
+    expect(p.subscription_product_id).toBe("professional_annual_119");
+    expect(db.rpcs).toEqual([{ name: "server_grant_subscription_credits", args: { p_user_id: USER, p_plan: "professional", p_event_id: e.id } }]);
+    expect(db.rpcs.map((x) => x.name)).not.toContain("clamp_credits_to_cap");
+  });
+
+  test("monthly→annual crossgrade: PRODUCT_CHANGE is deferred (same tier, no grant); the RENEWAL that carries the annual product grants and re-points the product", async () => {
+    seedProfile({ plan: "professional", subscription_product_id: "professional_monthly_19", subscription_expires_at: new Date(Date.now() + 10 * DAY).toISOString() });
+    const change = ev({ type: "PRODUCT_CHANGE", product_id: "professional_monthly_19", new_product_id: "professional_annual_119" });
+    expect((await post(change)).body.outcome).toBe("change_deferred");
+    expect(db.rpcs.length).toBe(0);
+    expect(db.profile(USER)!.subscription_product_id).toBe("professional_monthly_19");
+    const renew = ev({ type: "RENEWAL", product_id: "professional_annual_119", expiration_at_ms: Date.now() + 375 * DAY });
+    expect((await post(renew)).body.outcome).toBe("active");
+    expect(db.profile(USER)!.subscription_product_id).toBe("professional_annual_119");
+    expect(db.rpcs).toEqual([{ name: "server_grant_subscription_credits", args: { p_user_id: USER, p_plan: "professional", p_event_id: renew.id } }]);
+    expect(db.rpcs.map((x) => x.name)).not.toContain("clamp_credits_to_cap"); // same tier: never a clamp
+  });
+
+  test("legacy packs still grant server-side after leaving the paywall (credits_10 / credits_25 purchases made before 1.0.20)", async () => {
+    seedProfile();
+    for (const [product, credits] of [["credits_10", 10], ["credits_25", 25]] as const) {
+      db.rpcs = [];
+      const e = ev({ type: "NON_RENEWING_PURCHASE", product_id: product });
+      expect((await post(e)).body.outcome).toBe("pack");
+      expect(db.rpcs).toEqual([{ name: "grant_credit_pack", args: { p_user_id: USER, p_credits: credits, p_event_id: e.id, p_product_id: product } }]);
+    }
   });
 
   test("the legacy unlimited SKU still grants as plan 'unlimited' (the server maps it to 400/800); no clamp on renewal or upgrade", async () => {

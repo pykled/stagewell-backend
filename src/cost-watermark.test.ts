@@ -11,6 +11,7 @@ import { effectivePlan as effectivePlanViaListing } from "./routes/listing-page"
 import { policyForPlan as policyViaStage } from "./routes/stage";
 import {
   generationCostCents,
+  costCentsFromUsage,
   successRow,
   refundedRow,
   PROFILE_POLICY_COLS,
@@ -35,6 +36,28 @@ describe("cost_cents", () => {
     expect(r.output_size).toBe("2K");
     expect(r.options).toEqual({ a: 1, attempts: 2 });
     expect(r.error).toBeNull();
+  });
+  // 1.0.20 §4.4: cost from Gemini usageMetadata (token counts) when token prices are configured;
+  // the per-image estimate stays the fallback, and the token counts are always kept on the row.
+  test("costCentsFromUsage: token counts × configured per-million prices, whole cents, never NaN", () => {
+    const usage = { promptTokenCount: 1500, candidatesTokenCount: 1290, totalTokenCount: 2790 };
+    expect(costCentsFromUsage(usage, "2K", { inputUsdPerM: 0.3, outputUsdPerM: 30 })).toBe(4);   // 0.00045 + 0.0387 = 3.9c → 4
+    expect(costCentsFromUsage(usage, "2K", { inputUsdPerM: 0.3, outputUsdPerM: 60 })).toBe(8);
+    expect(costCentsFromUsage(usage, "2K", null)).toBe(10);                                      // no prices → size estimate
+    expect(costCentsFromUsage(undefined, "2K", { inputUsdPerM: 0.3, outputUsdPerM: 30 })).toBe(10); // no usage → size estimate
+    expect(costCentsFromUsage({ promptTokenCount: Number.NaN, candidatesTokenCount: 1290 }, "1K", { inputUsdPerM: 0.3, outputUsdPerM: 30 })).toBe(4);
+    expect(costCentsFromUsage({ promptTokenCount: -5, candidatesTokenCount: -1 }, "1K", { inputUsdPerM: 0.3, outputUsdPerM: 30 })).toBe(7);
+  });
+  test("succeeded row with usage: cost from tokens when priced, and the token counts ride along in options", () => {
+    const usage = { promptTokenCount: 1500, candidatesTokenCount: 1290, totalTokenCount: 2790 };
+    const priced = successRow({ latencyMs: 12, size: "2K", options: { a: 1 }, attempts: 1, storageError: null, usage, prices: { inputUsdPerM: 0.3, outputUsdPerM: 30 } });
+    expect(priced.cost_cents).toBe(4);
+    expect(priced.options).toEqual({ a: 1, attempts: 1, usage: { prompt_tokens: 1500, output_tokens: 1290, total_tokens: 2790 }, cost_basis: "usage" });
+    const unpriced = successRow({ latencyMs: 12, size: "2K", options: {}, attempts: 1, storageError: null, usage, prices: null });
+    expect(unpriced.cost_cents).toBe(10);
+    expect(unpriced.options).toMatchObject({ usage: { prompt_tokens: 1500, output_tokens: 1290 }, cost_basis: "size_estimate" });
+    const none = successRow({ latencyMs: 12, size: "1K", options: {}, attempts: 1, storageError: null });
+    expect(none.options).toEqual({ attempts: 1 });
   });
   test("refunded row costs 0 (credit returned, no image billed)", () => {
     const r = refundedRow({ code: "blocked", latencyMs: 5, options: {}, attempts: 1 });
