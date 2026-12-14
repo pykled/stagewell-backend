@@ -213,7 +213,7 @@ export function createCronRouter(deps: CronDeps = defaultDeps) {
     const nowMs = deps.now();
     const sender = deps.sender();
     const skipped: Counter = {};
-    let sent = 0, queued = 0, failed = 0, wouldSend = 0;
+    let sent = 0, queued = 0, failed = 0, wouldSend = 0, markErrors = 0;
 
     // Intro purchases of the monthly Pro SKU in the last 60 days that were applied to a profile.
     const { data: events, error: eErr } = await supabase
@@ -247,6 +247,8 @@ export function createCronRouter(deps: CronDeps = defaultDeps) {
       if (nErr) { log("error", "notice_lookup", { ...ctx, code: nErr.code }); bump(skipped, "lookup_error"); continue; }
       const priorRow = prior as { id: number; status: string; meta?: Record<string, unknown> } | null;
       if (priorRow?.status === "sent") { bump(skipped, "already_sent"); continue; }
+      // A claim was written and the outcome never confirmed: the email may have gone out, so never send again.
+      if (priorRow?.status === "queued" && priorRow.meta?.send_started_at) { bump(skipped, "send_unconfirmed"); continue; }
       const attempts = Number(priorRow?.meta?.attempts ?? 0);
       if (priorRow?.status === "failed" && attempts >= MAX_SEND_ATTEMPTS) { bump(skipped, "gave_up"); continue; }
 
@@ -289,33 +291,43 @@ export function createCronRouter(deps: CronDeps = defaultDeps) {
         const { data: inserted } = await supabase.from("notices").select("id").eq("request_id", requestId).maybeSingle();
         rowId = (inserted as { id: number } | null)?.id ?? null;
       }
+      if (rowId === null) { markErrors += 1; log("error", "notice_mark_failed", { ...ctx, stage: "row_id" }); continue; }
 
       if (!sender || !email) {
         const reason = !email ? "no_email" : "no_sender";
-        if (rowId !== null) await supabase.from("notices").update({ status: "queued", channel: "manual", meta: { ...baseMeta, reason } }).eq("id", rowId);
+        const { error: qErr } = await supabase.from("notices").update({ status: "queued", channel: "manual", meta: { ...baseMeta, reason } }).eq("id", rowId);
+        if (qErr) { markErrors += 1; log("error", "notice_mark_failed", { ...ctx, stage: "queued", code: qErr.code }); }
         queued += 1;
         log("warn", "notice_queued", { ...ctx, reason, lead_days: leadDays, late });
         continue;
       }
 
+      // Claim before sending: if this write fails nothing is sent; if the post-send write fails the claim still blocks a resend.
+      const { error: cErr } = await supabase.from("notices").update({ status: "queued", channel: sender.channel, meta: { ...baseMeta, send_started_at: new Date(nowMs).toISOString() } }).eq("id", rowId);
+      if (cErr) { markErrors += 1; log("error", "notice_mark_failed", { ...ctx, stage: "claim", code: cErr.code }); continue; }
       const ok = await sender.send(email, message);
       const nextAttempts = attempts + 1;
       if (ok) {
         sent += 1;
-        if (rowId !== null) await supabase.from("notices").update({ status: "sent", channel: sender.channel, sent_at: new Date(nowMs).toISOString(), meta: { ...baseMeta, attempts: nextAttempts, sender: sender.name } }).eq("id", rowId);
+        const { error: sErr } = await supabase.from("notices").update({ status: "sent", channel: sender.channel, sent_at: new Date(nowMs).toISOString(), meta: { ...baseMeta, attempts: nextAttempts, sender: sender.name } }).eq("id", rowId);
+        if (sErr) { markErrors += 1; log("error", "notice_mark_failed", { ...ctx, stage: "sent", code: sErr.code }); }
         log("info", "notice_sent", { ...ctx, lead_days: leadDays, late, sender: sender.name });
       } else {
         failed += 1;
-        if (rowId !== null) await supabase.from("notices").update({ status: "failed", channel: sender.channel, meta: { ...baseMeta, attempts: nextAttempts, sender: sender.name } }).eq("id", rowId);
+        const { error: fErr } = await supabase.from("notices").update({ status: "failed", channel: sender.channel, meta: { ...baseMeta, attempts: nextAttempts, sender: sender.name } }).eq("id", rowId);
+        if (fErr) { markErrors += 1; log("error", "notice_mark_failed", { ...ctx, stage: "failed", code: fErr.code }); }
         log("error", "notice_failed", { ...ctx, attempts: nextAttempts, sender: sender.name });
       }
     }
 
     if (queued > 0) {
-      await deps.alert(`Stagewell: ${queued} intro renewal notice${queued === 1 ? "" : "s"} queued and NOT sent (no email sender configured or no address on file). Send them manually within the §17602 window: see public.notices where status = 'queued'.`);
+      await deps.alert(`Stagewell: ${queued} intro renewal notice${queued === 1 ? "" : "s"} queued and NOT sent (no email sender configured or no address on file). Send them manually within the §17602 window: see public.notices where status = 'queued' (after a manual send set status = 'sent', or the cron may send it again once a sender is configured).`);
     }
-    log("info", "renewal_notices_done", { checked: intros.length, sent, queued, failed, would_send: wouldSend, skipped, dry });
-    return c.json({ ok: true, dry, checked: intros.length, sent, queued, failed, would_send: wouldSend, skipped });
+    if (markErrors > 0) {
+      await deps.alert(`Stagewell: ${markErrors} intro renewal notice status write${markErrors === 1 ? "" : "s"} failed (public.notices). Rows with meta.send_started_at and status 'queued' may already have been emailed: check them by hand and set status = 'sent' or clear send_started_at. The cron will not resend them.`);
+    }
+    log("info", "renewal_notices_done", { checked: intros.length, sent, queued, failed, would_send: wouldSend, mark_errors: markErrors, skipped, dry });
+    return c.json({ ok: true, dry, checked: intros.length, sent, queued, failed, would_send: wouldSend, mark_errors: markErrors, skipped });
   });
 
   return router;

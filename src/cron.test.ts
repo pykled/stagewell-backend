@@ -469,7 +469,7 @@ describe("POST /api/cron/renewal-notices", () => {
     const r1 = await post("renewal-notices");
     expect(sent.length).toBe(1);
     expect(r1.body).toMatchObject({ sent: 1, mark_errors: 1 });
-    expect(alerts.join("\n")).toMatch(/could not be marked sent/);
+    expect(alerts.join("\n")).toMatch(/status write failed/);
     expect(logged.join("\n")).toContain("notice_mark_failed");
     db.failUpdate = null;
     nowMs += DAY / 4;
