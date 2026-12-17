@@ -82,74 +82,88 @@ const FURNITURE_BY_ROOM: Record<RoomType, string> = {
     "Modern desk with ergonomic chair, desk lamp, bookshelf with books and decor, wall art or motivational prints, floating shelves, desk accessories",
 };
 
-const PRESERVE_BLOCK = `CRITICAL - PRESERVE THE ROOM STRUCTURE EXACTLY:
-- Keep the EXACT same walls, wall color, wall texture, and paint
-- Keep the EXACT same flooring (hardwood, carpet, tile, etc.)
-- Keep the EXACT same windows, window frames, and natural lighting direction
-- Keep the EXACT same doors, door frames, and trim/molding
-- Keep the EXACT same ceiling, ceiling height, and any ceiling features
-- Keep the EXACT same room dimensions, angles, and camera perspective
-- Keep the EXACT same architectural details (built-ins, fireplaces, alcoves, counters, cabinets)
-- Keep any permanent fixtures (light fixtures, ceiling fans, built-in shelving)
-- Do NOT change the room structure, layout, or dimensions in any way`;
+/**
+ * Structure rules shared by every staging path and style (2026-12-17 feedback:
+ * the model rebuilt a sloped under-stair wall, moved a door and re-framed a
+ * tilted 0.5x shot). The rules come FIRST in every prompt, are concrete about
+ * irregular architecture, and forbid the "fixes" an image model likes to make.
+ */
+const PRESERVE_BLOCK = `THIS IS A PHOTO EDIT, NOT A NEW RENDER. The output must be the SAME PHOTOGRAPH with only movable furniture and decor changed.
+
+NON-NEGOTIABLE - THE BUILDING AND THE CAMERA DO NOT CHANGE:
+- Same camera: identical viewpoint, lens, focal length, framing, crop, aspect ratio and horizon. Do NOT straighten, rotate, zoom, re-center, re-crop or widen the view. If the photo is tilted or distorted, the result is tilted or distorted in exactly the same way.
+- Same walls: every wall stays in its exact position, length, angle and height, including sloped, angled or half walls, knee walls, soffits, bulkheads, stair undersides, alcoves, nooks, niches and chimney breasts. Same paint color and texture.
+- Same windows: same number, size, position, frame, sill, blinds or coverings, and the same view outside. Never add, remove, enlarge or move a window.
+- Same doors and openings: same number, position, size, swing, trim and hardware. Never add, remove, move or close a door, doorway, closet, archway or pass-through.
+- Same ceiling: same height, slope, beams, vaults, soffits, recessed lights, fans, vents and smoke detectors.
+- Same floor: same material, color, plank or tile direction, thresholds, steps and level changes.
+- Same permanent elements: built-ins, cabinets, counters, columns, stairs, railings, fireplaces, radiators, outlets, switches, trim, molding and baseboards stay exactly where they are.
+- If the room is awkward, cramped, irregular or oddly angled, keep it that way. Never simplify, square off, enlarge, idealize or "fix" the architecture.
+- Lighting direction and window light stay the same.
+
+If a requested furniture piece does not fit without changing the room, leave that piece out. Changing the building is never acceptable.`;
 
 /**
- * Build the staging prompt. Ported verbatim from the former client-side
- * generatePrompt() so output quality does not change with the move to the proxy.
+ * Build the staging prompt. One shared structure block for every path and
+ * style, then the task. Declutter mode removes loose items only.
  */
 export function buildStagingPrompt(
   roomType: RoomType,
   style: RoomStyle,
-  options: { declutterOnly?: boolean } = {},
+  options: { declutterOnly?: boolean; feedback?: string } = {},
 ): string {
   const roomLabel = ROOM_LABELS[roomType].toLowerCase();
   const styleLabel = STYLE_LABELS[style].toLowerCase();
+  const feedback = options.feedback?.trim()
+    ? `\n\nA PREVIOUS ATTEMPT AT THIS EDIT WAS REJECTED because it changed the building: ${options.feedback.trim()}\nDo not repeat that. Keep those elements exactly as they are in the input photo.`
+    : "";
 
   if (options.declutterOnly) {
-    return `You are a professional virtual stager for real estate photography. Edit this ${roomLabel} image to REMOVE all furniture, decor, rugs, clutter and personal items so the room appears completely empty and clean.
+    return `You are a professional virtual stager for real estate photography. Edit this ${roomLabel} photo to REMOVE the loose contents so the room appears empty and clean.
 
 ${PRESERVE_BLOCK}
 
-REMOVE EVERYTHING MOVABLE:
-- Remove all furniture, rugs, curtains that are not built-in, wall art, plants, appliances that are not built-in, and personal items
-- Fill in the floor and walls behind removed items realistically, matching the existing materials, colors and lighting
+REMOVE ONLY WHAT IS LOOSE (not attached to the building):
+- Remove furniture, rugs, free-standing lamps, wall art and mirrors that hang on hooks, plants, boxes, clothing, electronics, free-standing appliances and personal items
+- Keep everything attached to the building: blinds, curtain rods, built-in shelving, cabinets, counters, fixtures, fans, radiators, outlets, thermostats and trim
+- Fill in the floor and walls behind removed items realistically, matching the existing materials, colors and lighting; the wall or floor you reveal must continue the same surface that is visible next to it
 - Keep the room's natural light, shadows and perspective consistent
 
 QUALITY REQUIREMENTS:
 - Photorealistic result that looks like a real photograph of the empty room, not CGI
-- No artifacts, ghosting or leftover outlines where objects were removed
+- No artifacts, ghosting or leftover outlines where objects were removed${feedback}
 
-The final image should look like an actual photograph of the same ${roomLabel}, completely empty and ready to be staged.`;
+The final image should look like the SAME photograph of the same ${roomLabel}, taken from the same spot, with the loose contents removed.`;
   }
 
   const furniture = FURNITURE_BY_ROOM[roomType];
 
-  return `You are a professional virtual stager for real estate photography. Edit this ${roomLabel} image to add virtual staging.
+  return `You are a professional virtual stager for real estate photography. Edit this ${roomLabel} photo to add virtual staging.
 
 ${PRESERVE_BLOCK}
 
 HANDLING EXISTING FURNITURE:
-- If the room already has furniture, mentally remove ALL existing furniture first
-- Strip the room to its empty architectural state (walls, floors, windows, doors, built-ins only)
+- If the room already has furniture, mentally remove ALL existing loose furniture and decor first
+- Strip the room to its empty architectural state (walls, floors, windows, doors, built-ins only), keeping that architecture exactly as photographed
 - Then virtually stage with new furniture as if starting with an empty room
 - Do NOT blend old and new furniture - replace everything with cohesive new staging
-- The result should look like the room was emptied and then professionally staged
+- The result should look like the room was emptied and then professionally staged, from the same camera
 
 ADD NEW STAGING (${styleLabel} style):
 ${furniture}
 - Area rug to anchor the furniture grouping (if appropriate for the space)
 - Potted plants (floor and/or tabletop)
 - Coordinated accent pieces and accessories
-- Ensure furniture placement makes sense for the room's layout and traffic flow
+- Ensure furniture placement makes sense for the room's actual layout and traffic flow; furniture sits in front of walls, never replaces or hides a door, window or opening
 
 QUALITY REQUIREMENTS:
 - Furniture must have realistic shadows and lighting matching the room's natural light source
 - Proper scale - furniture sized appropriately for the room dimensions
 - Photorealistic rendering that looks like a real photograph, not CGI
 - Magazine-quality real estate photography result
-- Consistent lighting throughout - new furniture should match existing light conditions
+- Consistent lighting throughout - new furniture should match existing light conditions${feedback}
 
-The final image should look like an actual photograph of a beautifully staged ${roomLabel} that was professionally photographed, not a digital rendering or composite.`;
+The final image should look like the SAME photograph of this ${roomLabel}, taken from the same spot with the same lens, now beautifully staged in ${styleLabel} style.`;
 }
 
 export type GeminiErrorCode =

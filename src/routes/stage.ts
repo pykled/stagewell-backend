@@ -79,6 +79,8 @@ import {
   type GeminiUsage,
 } from "../lib/gemini";
 import { readImageDimensions } from "../lib/image-dims";
+import { straightenImage, type StraightenInfo } from "../lib/straighten";
+import { checkStructure, type StructureCheckResult } from "../lib/structure-check";
 import { SlidingWindowLimiter, InflightLimiter, IpHeaderReporter, resolveClientIp, type TrustIpHeader } from "../lib/ratelimit";
 import { fingerprint } from "../lib/redact";
 import { policyForPlan, effectivePlan, type PlanRow } from "../lib/plan";
@@ -336,6 +338,104 @@ export async function watermarkForResponse(
   } catch {
     return clean;
   }
+}
+
+// ─── Structure guard: generate → judge → one retry with feedback ──────────────
+export interface GuardedGeneration {
+  result: Awaited<ReturnType<typeof generateStagedImage>>;
+  /** Total Gemini image attempts across the first run and the retry. */
+  attempts: number;
+  check: {
+    enabled: boolean;
+    first: StructureCheckResult | null;
+    retried: boolean;
+    second: StructureCheckResult | null;
+    /** Which generation was returned: 1 = first, 2 = retry. */
+    kept: 1 | 2;
+    skipped: "disabled" | "deadline" | null;
+  };
+}
+
+/** Time the judge + a retry need before the request deadline; below this the check is skipped. */
+export const STRUCTURE_CHECK_MIN_REMAINING_MS = 25_000;
+export const STRUCTURE_RETRY_MIN_REMAINING_MS = 40_000;
+
+/**
+ * Run the image model, then the structure judge; when the judge is confident the
+ * building or camera changed, regenerate ONCE with its findings in the prompt
+ * (same size, same guard, same deadline) and return the retry. Everything is
+ * fail-open: an unknown verdict or a short deadline keeps the first image.
+ * `deps` lets tests drive it without network.
+ */
+export async function generateWithStructureGuard(
+  args: {
+    imageBase64: string;
+    mimeType: string;
+    size: ImageSize;
+    deadlineAt: number;
+    declutterOnly: boolean;
+    buildPrompt: (feedback?: string) => string;
+  },
+  deps: {
+    generate?: typeof generateStagedImage;
+    check?: typeof checkStructure;
+    enabled?: boolean;
+    retry?: boolean;
+    now?: () => number;
+  } = {},
+): Promise<GuardedGeneration> {
+  const generate = deps.generate ?? generateStagedImage;
+  const check = deps.check ?? checkStructure;
+  const enabled = deps.enabled ?? env.STAGE_STRUCTURE_CHECK === "on";
+  const retryAllowed = deps.retry ?? env.STAGE_STRUCTURE_RETRY === "1";
+  const now = deps.now ?? Date.now;
+
+  const first = await generate({ imageBase64: args.imageBase64, mimeType: args.mimeType, prompt: args.buildPrompt(), size: args.size, deadlineAt: args.deadlineAt });
+  const out: GuardedGeneration = { result: first, attempts: first.attempts, check: { enabled, first: null, retried: false, second: null, kept: 1, skipped: null } };
+  if (!enabled) {
+    out.check.skipped = "disabled";
+    return out;
+  }
+  if (args.deadlineAt - now() < STRUCTURE_CHECK_MIN_REMAINING_MS) {
+    out.check.skipped = "deadline";
+    return out;
+  }
+  const before = { base64: args.imageBase64, mimeType: args.mimeType };
+  out.check.first = await check({ before, after: { base64: first.imageBase64, mimeType: first.mimeType }, declutter: args.declutterOnly });
+  if (out.check.first.verdict !== "fail" || !retryAllowed) return out;
+  if (args.deadlineAt - now() < STRUCTURE_RETRY_MIN_REMAINING_MS) return out;
+
+  const feedback = out.check.first.issues.join("; ") || "walls, windows, doors, ceiling or camera framing were changed";
+  let second;
+  try {
+    second = await generate({ imageBase64: args.imageBase64, mimeType: args.mimeType, prompt: args.buildPrompt(feedback), size: args.size, deadlineAt: args.deadlineAt });
+  } catch (err) {
+    // The retry failing must not lose a paid, delivered-quality first image.
+    if (err instanceof GeminiError) out.attempts += err.attempts;
+    out.check.retried = true;
+    return out;
+  }
+  out.check.retried = true;
+  out.attempts += second.attempts;
+  // Judge the retry too (cheap) so the row records it; the retry is returned
+  // either way: it carried explicit feedback, and we have no better signal.
+  if (args.deadlineAt - now() >= 8_000) {
+    out.check.second = await check({ before, after: { base64: second.imageBase64, mimeType: second.mimeType }, declutter: args.declutterOnly });
+  }
+  out.result = second;
+  out.check.kept = 2;
+  return out;
+}
+
+/** Compact record of the guard for `generations.options` (no image data, bounded strings). */
+export function structureCheckRow(g: GuardedGeneration["check"]): Record<string, unknown> {
+  const fold = (r: StructureCheckResult | null) => (r ? { verdict: r.verdict, issues: r.issues.slice(0, 4).map((i) => i.slice(0, 120)), error: r.error, ms: r.latencyMs, usage: r.usage ? { prompt_tokens: r.usage.promptTokenCount ?? 0, output_tokens: r.usage.candidatesTokenCount ?? 0 } : undefined } : null);
+  return { enabled: g.enabled, skipped: g.skipped, first: fold(g.first), retried: g.retried, second: fold(g.second), kept: g.kept };
+}
+
+/** Compact record of the straightening step for `generations.options` and the response. */
+export function straightenRow(i: StraightenInfo): Record<string, unknown> {
+  return { applied: i.applied, reason: i.reason, roll_deg: i.rollDeg, keystone_deg: i.keystoneEdgeDeg, keep: i.keep, lines: i.lines, confidence: i.confidence, ms: i.ms };
 }
 
 // ─── Spend-guard seeding from the generations table (once per UTC day) ────────
@@ -779,18 +879,32 @@ stageRouter.post("/", async (c) => {
       if (genErr) console.warn(`[Stage] generations upsert failed user=${user.id} req=${requestId}: ${genErr.message}`);
     }
 
-    // ── 10. Gemini ──────────────────────────────────────────────────────────
-    const prompt = buildStagingPrompt(fields.room_type, fields.style, { declutterOnly: fields.declutter_only });
+    // ── 9c. Deterministic straightening (never generative; fail-open) ─────────
+    // A tilted / keystoned source makes the image model re-frame the room, so
+    // the roll is removed BEFORE Gemini sees the photo. The straightened bytes
+    // become the stored "before" too, so before/after line up on the share page.
+    const straightened = await straightenImage(buf, { mode: env.STAGE_STRAIGHTEN });
+    const srcBuf = straightened.info.applied ? straightened.buf : buf;
+    const srcMime = straightened.info.applied && straightened.mimeType ? (straightened.mimeType as typeof mimeType) : mimeType;
+    if (straightened.info.applied) {
+      console.log(`[Stage] straightened user=${user.id} req=${requestId} roll=${straightened.info.rollDeg} keystone=${straightened.info.keystoneEdgeDeg} keep=${straightened.info.keep} ms=${straightened.info.ms}`);
+    }
+
+    // ── 10. Gemini (+ structure judge, one retry) ───────────────────────────
+    const buildPrompt = (feedback?: string) => buildStagingPrompt(fields.room_type, fields.style, { declutterOnly: fields.declutter_only, feedback });
 
     let result;
+    let guarded: GuardedGeneration | null = null;
     try {
-      result = await generateStagedImage({
-        imageBase64: buf.toString("base64"),
-        mimeType,
-        prompt,
+      guarded = await generateWithStructureGuard({
+        imageBase64: srcBuf.toString("base64"),
+        mimeType: srcMime,
         size: policy.size,
         deadlineAt,
+        declutterOnly: fields.declutter_only,
+        buildPrompt,
       });
+      result = guarded.result;
     } catch (err) {
       const gerr = err instanceof GeminiError ? err : new GeminiError("upstream_error", err instanceof Error ? err.name : "error");
       console.error(`[Stage] generation failed user=${user.id} req=${requestId} code=${gerr.code} status=${gerr.status ?? "-"} msg=${gerr.message}`);
@@ -843,7 +957,7 @@ stageRouter.post("/", async (c) => {
       listingId,
       roomType: fields.room_type,
       style: fields.style,
-      before: { buf, mimeType },
+      before: { buf: srcBuf, mimeType: srcMime },
       after: { buf: afterBuf, mimeType: afterMime },
     });
 
@@ -858,8 +972,8 @@ stageRouter.post("/", async (c) => {
       const row = successRow({
         latencyMs,
         size: result.sizeRequested,
-        options: genOptions,
-        attempts: result.attempts,
+        options: { ...genOptions, straighten: straightenRow(straightened.info), structure_check: guarded ? structureCheckRow(guarded.check) : null },
+        attempts: guarded?.attempts ?? result.attempts,
         storageError: persisted.status === "ready" ? null : `storage:${persisted.error}`.slice(0, 200),
         usage: result.usage,
       });
@@ -872,7 +986,8 @@ stageRouter.post("/", async (c) => {
         if (updErr) console.warn(`[Stage] generations success update failed user=${user.id} req=${requestId}: ${updErr.message}`);
       }
     }
-    console.log(`[Stage] ok user=${user.id} req=${requestId} image=${imageId} plan=${plan} size=${result.sizeRequested} attempts=${result.attempts} watermark=${policy.watermark} storage=${persisted.status} gemini_ms=${result.latencyMs} total_ms=${latencyMs}`);
+    const chk = guarded?.check;
+    console.log(`[Stage] ok user=${user.id} req=${requestId} image=${imageId} plan=${plan} size=${result.sizeRequested} attempts=${guarded?.attempts ?? result.attempts} structure=${chk?.first?.verdict ?? chk?.skipped ?? "-"}${chk?.retried ? `>retry:${chk.second?.verdict ?? "-"}` : ""} straighten=${straightened.info.applied ? straightened.info.rollDeg : straightened.info.reason} watermark=${policy.watermark} storage=${persisted.status} gemini_ms=${result.latencyMs} total_ms=${latencyMs}`);
 
     // Free tier: the response carries watermarked bytes (storage keeps the clean copy for the share page).
     const wm = await watermarkForResponse(afterBuf, afterMime, policy.watermark);
@@ -889,6 +1004,8 @@ stageRouter.post("/", async (c) => {
       credit_status: "ok",
       model: result.model,
       latency_ms: latencyMs,
+      preprocess: { straighten: straightenRow(straightened.info) },
+      structure_check: guarded ? { verdict: guarded.check.first?.verdict ?? null, retried: guarded.check.retried, kept: guarded.check.kept } : null,
       storage:
         persisted.status === "ready"
           ? { status: "ready", before_path: persisted.beforePath, after_path: persisted.afterPath, listing_id: persisted.listingId }

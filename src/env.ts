@@ -46,6 +46,20 @@ const envSchema = z.object({
   /** Max HTTP attempts per staging request (1–3). Was 3; 2 halves worst-case amplification. */
   GEMINI_MAX_ATTEMPTS: z.string().regex(/^[1-3]$/).catch("2"),
 
+  // 2026-12-17 staging quality (lib/straighten.ts, lib/structure-check.ts)
+  /**
+   * Deterministic pre-staging straightening of the source photo: "roll" = rotation
+   * only (default; robust to ~0.4°), "on" = rotation + vertical keystone, "off".
+   * Never generative; capped at a few degrees and skipped when the evidence is weak.
+   */
+  STAGE_STRAIGHTEN: z.enum(["on", "roll", "off"]).catch("roll"),
+  /** After a generation, ask a cheap vision model whether the building/camera changed. */
+  STAGE_STRUCTURE_CHECK: z.enum(["on", "off"]).catch("on"),
+  /** Regenerate once (with the judge's findings in the prompt) when the check fails. */
+  STAGE_STRUCTURE_RETRY: z.enum(["0", "1"]).catch("1"),
+  /** Vision model for the structure check (same key). Text-only output, ~$0.001 per check. */
+  GEMINI_JUDGE_MODEL: z.string().min(1).catch("gemini-2.5-flash"),
+
   // Gemini spend guard (lib/gemini-guard.ts). Counters reset at 00:00 UTC.
   /** Successful generations per day. Failed / refunded attempts do not count here (Checker MED-1). */
   GEMINI_DAILY_REQUEST_CEILING: z.string().regex(/^\d+$/).catch("400"),
