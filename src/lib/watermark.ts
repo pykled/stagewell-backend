@@ -1,15 +1,24 @@
 /**
- * Server-side watermark for staged photos shown to the public on /l/:id when the
- * listing belongs to a free-plan account.
+ * Server-side watermark for free-plan staged photos: the /api/stage response
+ * (lib/stage.ts `watermarkForResponse`) and the public listing page /l/:id.
  *
  * Why here: the app watermarks free-tier results on the device, but the clean
  * image is what gets stored, so the public page used to hand it out to anyone
  * with the link (VALUE_PACKAGE §B P5 "clean-image bypass"). This closes it.
  *
  * How: `sharp` composites the same logo the app uses (public/stagewell-watermark.png)
- * as a low-opacity tile over the whole image plus a solid badge in the corner, so a
- * crop cannot remove it. No text is rendered (SVG text needs system fonts, which a
- * Nixpacks image does not ship), so the output is identical on macOS and Railway.
+ * two ways:
+ *   - a sparse, low-opacity, staggered (brick) tile over the whole image, so a crop
+ *     cannot remove the mark, with a clean exclusion zone cut out around the corner
+ *     badge so the two never overlap (2026-12-17 feedback: "too heavy, runs behind
+ *     the solid logo");
+ *   - one solid badge in the bottom-left corner, sized and placed EXACTLY where the
+ *     1.0.18 app draws its own on-device badge (15 % of the width, 20 px padding),
+ *     so an app that still marks on device paints over the same pixels instead of
+ *     adding a second logo. 1.0.21+ skips the device mark when `watermark_applied`.
+ * No text is rendered (SVG text needs system fonts, which a Nixpacks image does
+ * not ship), so the output is identical on macOS and Railway. The California
+ * AB 723 disclosure label / QR are drawn by the app at export time, on top.
  *
  * Fail closed: if sharp cannot load or the image cannot be decoded, callers get
  * `null` and must NOT fall back to the clean bytes. /health reports `watermark`.
@@ -19,11 +28,26 @@ import type { Sharp } from "sharp";
 type SharpFactory = typeof import("sharp").default;
 
 const LOGO_URL = new URL("../../public/stagewell-watermark.png", import.meta.url);
-/** Tile logo width as a fraction of the image width; the gap keeps the tile sparse. */
-const TILE_WIDTH_FRACTION = 0.2;
-const TILE_OPACITY = 0.45;
-const BADGE_WIDTH_FRACTION = 0.22;
-const BADGE_OPACITY = 1;
+
+/** Tile geometry (fractions of the image width unless noted). Exported for tests. */
+export const WATERMARK_GEOMETRY = {
+  /** Logo width inside the tile. */
+  tileWidthFraction: 0.14,
+  /** Tile alpha (was 0.45; the shadow underneath scales with it). */
+  tileOpacity: 0.28,
+  /** Horizontal gap between logos on a row, as a multiple of the logo width (was 0.5). */
+  tileGapX: 1.0,
+  /** Vertical gap between rows, as a multiple of the logo height (was ~0.5). Rows are staggered. */
+  tileGapY: 1.8,
+  /** Corner badge: same as the app's on-device mark (lib/watermark.ts in the app). */
+  badgeWidthFraction: 0.15,
+  badgePaddingPx: 20,
+  badgeOpacity: 1,
+  /** Exclusion zone around the badge where the tile is cut out, as multiples of the badge size. */
+  exclusionPadX: 0.5,
+  exclusionPadY: 1.0,
+} as const;
+
 const JPEG_QUALITY = 84;
 
 /**
@@ -122,12 +146,15 @@ async function alphaGain(sharp: SharpFactory, logo: Uint8Array): Promise<number>
   return logoAlphaGain;
 }
 
+/** Where the white glyphs land inside a `logoAt` canvas (shadow extend + offset). */
+const GLYPH_INSET = 2;
+
 /**
  * Logo scaled to `width` px, white with a soft navy shadow underneath so it reads
- * on white walls as well as dark floors, alpha multiplied by `opacity`, optional
- * transparent padding (gaps between tile repeats). PNG bytes.
+ * on white walls as well as dark floors, alpha multiplied by `opacity`. PNG bytes
+ * plus the glyph box size. The canvas is the glyph box plus GLYPH_INSET on each side.
  */
-async function logoAt(sharp: SharpFactory, logo: Uint8Array, width: number, opacity: number, pad: number): Promise<Buffer> {
+async function logoAt(sharp: SharpFactory, logo: Uint8Array, width: number, opacity: number): Promise<{ png: Buffer; glyphW: number; glyphH: number; canvasW: number; canvasH: number }> {
   const gain = await alphaGain(sharp, logo);
   const w = Math.max(16, Math.round(width));
   const scaled: Sharp = sharp(logo).resize({ width: w }).ensureAlpha();
@@ -137,20 +164,41 @@ async function logoAt(sharp: SharpFactory, logo: Uint8Array, width: number, opac
   const shadow = await scaled
     .clone()
     .linear([0, 0, 0, gain * opacity * 0.9], [NAVY.r, NAVY.g, NAVY.b, 0])
-    .extend({ top: 2, bottom: 2, left: 2, right: 2, background: { r: 0, g: 0, b: 0, alpha: 0 } })
+    .extend({ top: GLYPH_INSET, bottom: GLYPH_INSET, left: GLYPH_INSET, right: GLYPH_INSET, background: { r: 0, g: 0, b: 0, alpha: 0 } })
     .blur(1.4)
     .png()
     .toBuffer();
   const sh = await sharp(shadow).metadata();
-  const canvasW = w + 4 + pad * 2;
-  const canvasH = (sh.height ?? h + 4) + pad * 2;
-  return sharp({ create: { width: canvasW, height: canvasH, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } })
+  const canvasW = w + GLYPH_INSET * 2;
+  const canvasH = sh.height ?? h + GLYPH_INSET * 2;
+  const png = await sharp({ create: { width: canvasW, height: canvasH, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } })
     .composite([
-      { input: shadow, left: pad + 1, top: pad + 1, blend: "over" },
-      { input: white, left: pad + 2, top: pad + 2, blend: "over" },
+      { input: shadow, left: 0, top: 0, blend: "over" },
+      { input: white, left: GLYPH_INSET, top: GLYPH_INSET, blend: "over" },
     ])
     .png()
     .toBuffer();
+  return { png, glyphW: w, glyphH: h, canvasW, canvasH };
+}
+
+/** Badge rectangle (glyph box) in image coordinates: identical to the app's on-device mark. */
+export function badgeRect(w: number, h: number, logoAspect = 55 / 150): { left: number; top: number; width: number; height: number } {
+  const g = WATERMARK_GEOMETRY;
+  const width = Math.max(16, Math.round(w * g.badgeWidthFraction));
+  const height = Math.round(width * logoAspect);
+  return { left: g.badgePaddingPx, top: Math.max(0, h - g.badgePaddingPx - height), width, height };
+}
+
+/** Rectangle the tile is cut out of: the badge plus padding, clamped to the image. */
+export function exclusionRect(w: number, h: number, badge: { left: number; top: number; width: number; height: number }): { left: number; top: number; width: number; height: number } {
+  const g = WATERMARK_GEOMETRY;
+  const px = Math.round(badge.width * g.exclusionPadX);
+  const py = Math.round(badge.height * g.exclusionPadY);
+  const left = Math.max(0, badge.left - px);
+  const top = Math.max(0, badge.top - py);
+  const right = Math.min(w, badge.left + badge.width + px);
+  const bottom = Math.min(h, badge.top + badge.height + py);
+  return { left, top, width: Math.max(1, right - left), height: Math.max(1, bottom - top) };
 }
 
 /**
@@ -171,18 +219,46 @@ export async function watermarkJpeg(input: Uint8Array, cacheKey?: string): Promi
     const w = meta.width ?? 0;
     const h = meta.height ?? 0;
     if (!w || !h || w * h > MAX_INPUT_PIXELS) return null;
+    const g = WATERMARK_GEOMETRY;
 
-    const tileW = w * TILE_WIDTH_FRACTION;
-    const [tile, badge] = await Promise.all([
-      logoAt(sharp, logo, tileW, TILE_OPACITY, Math.round(tileW * 0.25)),
-      logoAt(sharp, logo, w * BADGE_WIDTH_FRACTION, BADGE_OPACITY, 0),
+    const [tileLogo, badgeLogo] = await Promise.all([
+      logoAt(sharp, logo, w * g.tileWidthFraction, g.tileOpacity),
+      logoAt(sharp, logo, w * g.badgeWidthFraction, g.badgeOpacity),
     ]);
-    const margin = Math.max(8, Math.round(w * 0.02));
+
+    // Staggered (brick) tile cell: two logos, the second offset by half a cell in
+    // both axes, so rows do not line up and a crop still catches a mark.
+    const cellW = Math.round(tileLogo.canvasW * (1 + g.tileGapX));
+    const cellH = Math.round(tileLogo.canvasH * (1 + g.tileGapY)) * 2;
+    const cell = await sharp({ create: { width: cellW, height: cellH, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } })
+      .composite([
+        { input: tileLogo.png, left: 0, top: 0, blend: "over" },
+        { input: tileLogo.png, left: Math.round(cellW / 2), top: Math.round(cellH / 2), blend: "over" },
+      ])
+      .png()
+      .toBuffer();
+
+    // Full-size tile layer with the badge zone punched out (dest-out), so the
+    // tile never runs behind or across the solid corner mark.
+    const badge = badgeRect(w, h, badgeLogo.glyphH / badgeLogo.glyphW);
+    const hole = exclusionRect(w, h, badge);
+    const tileLayer = await sharp({ create: { width: w, height: h, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } })
+      .composite([
+        { input: cell, tile: true, blend: "over" },
+        {
+          input: { create: { width: hole.width, height: hole.height, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 1 } } },
+          left: hole.left,
+          top: hole.top,
+          blend: "dest-out",
+        },
+      ])
+      .png()
+      .toBuffer();
 
     const out = await base
       .composite([
-        { input: tile, tile: true, blend: "over" },
-        { input: badge, gravity: "southwest", blend: "over", left: margin, top: Math.max(0, h - margin - (await sharp(badge).metadata()).height!) },
+        { input: tileLayer, left: 0, top: 0, blend: "over" },
+        { input: badgeLogo.png, left: Math.max(0, badge.left - GLYPH_INSET), top: Math.max(0, badge.top - GLYPH_INSET), blend: "over" },
       ])
       .jpeg({ quality: JPEG_QUALITY, mozjpeg: true })
       .toBuffer();
