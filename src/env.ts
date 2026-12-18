@@ -135,6 +135,12 @@ const envSchema = z.object({
    */
   GEMINI_PRICE_INPUT_USD_PER_M: z.string().regex(/^\d+(\.\d+)?$/).optional().catch(undefined),
   GEMINI_PRICE_OUTPUT_USD_PER_M: z.string().regex(/^\d+(\.\d+)?$/).optional().catch(undefined),
+  /**
+   * Token prices (USD per million) for the structure judge (STAGE_JUDGE_MODEL). Unset →
+   * the gemini-2.5-flash list price in routes/stage.ts (JUDGE_PRICES_DEFAULT).
+   */
+  STAGE_JUDGE_PRICE_INPUT_USD_PER_M: z.string().regex(/^\d+(\.\d+)?$/).optional().catch(undefined),
+  STAGE_JUDGE_PRICE_OUTPUT_USD_PER_M: z.string().regex(/^\d+(\.\d+)?$/).optional().catch(undefined),
 });
 
 export type Env = z.infer<typeof envSchema>;

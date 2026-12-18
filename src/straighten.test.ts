@@ -3,7 +3,7 @@
  * Synthetic images only (drawn with sharp); no network, no live data.
  */
 import { describe, expect, test } from "bun:test";
-import sharp from "sharp";
+import sharp, { type Sharp } from "sharp";
 import {
   STRAIGHTEN_LIMITS,
   cropKeep,
@@ -178,7 +178,7 @@ describe("straighten: pure pieces", () => {
 // pre-rotation size, so orientations 5-8 used to warp with a swapped stride.
 describe("straighten: EXIF orientation 1-8 is honoured (no scrambling)", () => {
   // Stored-pixel transform that makes `sharp(stored).withMetadata({orientation:n}).rotate()` show the display image.
-  const storeFor: Record<number, (s: sharp.Sharp) => sharp.Sharp> = {
+  const storeFor: Record<number, (s: Sharp) => Sharp> = {
     1: (s) => s,
     2: (s) => s.flop(),
     3: (s) => s.rotate(180),
@@ -195,7 +195,7 @@ describe("straighten: EXIF orientation 1-8 is honoured (no scrambling)", () => {
     expect(rb.info.width).toBe(ra.info.width);
     expect(rb.info.height).toBe(ra.info.height);
     let d = 0;
-    for (let i = 0; i < ra.data.length; i++) d += Math.abs(ra.data[i] - rb.data[i]);
+    for (let i = 0; i < ra.data.length; i++) d += Math.abs(ra.data[i]! - rb.data[i]!);
     return d / ra.data.length;
   }
 
@@ -205,7 +205,7 @@ describe("straighten: EXIF orientation 1-8 is honoured (no scrambling)", () => {
       const ref = await straightenImage(display, { mode: "roll" });
       expect(ref.info.applied).toBe(true);
       for (let n = 1; n <= 8; n++) {
-        const stored = await storeFor[n](sharp(display)).jpeg({ quality: 95 }).toBuffer();
+        const stored = await storeFor[n]!(sharp(display)).jpeg({ quality: 95 }).toBuffer();
         const tagged = await sharp(stored).withMetadata({ orientation: n }).jpeg({ quality: 95 }).toBuffer();
         // sanity: the fixture really displays as `display`
         expect(await meanAbsDiff(await sharp(tagged).rotate().jpeg().toBuffer(), display)).toBeLessThan(6);

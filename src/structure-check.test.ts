@@ -135,7 +135,8 @@ describe("generateWithStructureGuard", () => {
         retry: true,
       },
     );
-    expect(prompts).toEqual(["", "door removed; window moved"]);
+    // Checker r1 LOW-1: the judge's words are mapped to fixed phrases before they reach the prompt.
+    expect(prompts).toEqual(["", "a door or doorway was added, removed or moved; a window was added, removed, resized or moved"]);
     expect(g.check).toMatchObject({ first: { verdict: "fail" }, retried: true, second: { verdict: "pass" }, kept: 2 });
     expect(g.attempts).toBe(3);
     expect(Buffer.from(g.result.imageBase64, "base64").toString()).toBe("two");

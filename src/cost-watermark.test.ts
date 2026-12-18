@@ -34,7 +34,7 @@ describe("cost_cents", () => {
     expect(r.status).toBe("succeeded");
     expect(r.cost_cents).toBe(10);
     expect(r.output_size).toBe("2K");
-    expect(r.options).toEqual({ a: 1, attempts: 2 });
+    expect(r.options).toEqual({ a: 1, attempts: 2, generations: 1 });
     expect(r.error).toBeNull();
   });
   // 1.0.20 §4.4: cost from Gemini usageMetadata (token counts) when token prices are configured;
@@ -52,12 +52,12 @@ describe("cost_cents", () => {
     const usage = { promptTokenCount: 1500, candidatesTokenCount: 1290, totalTokenCount: 2790 };
     const priced = successRow({ latencyMs: 12, size: "2K", options: { a: 1 }, attempts: 1, storageError: null, usage, prices: { inputUsdPerM: 0.3, outputUsdPerM: 30 } });
     expect(priced.cost_cents).toBe(4);
-    expect(priced.options).toEqual({ a: 1, attempts: 1, usage: { prompt_tokens: 1500, output_tokens: 1290, total_tokens: 2790 }, cost_basis: "usage" });
+    expect(priced.options).toEqual({ a: 1, attempts: 1, generations: 1, usage: { prompt_tokens: 1500, output_tokens: 1290, total_tokens: 2790 }, cost_basis: "usage" });
     const unpriced = successRow({ latencyMs: 12, size: "2K", options: {}, attempts: 1, storageError: null, usage, prices: null });
     expect(unpriced.cost_cents).toBe(10);
     expect(unpriced.options).toMatchObject({ usage: { prompt_tokens: 1500, output_tokens: 1290 }, cost_basis: "size_estimate" });
     const none = successRow({ latencyMs: 12, size: "1K", options: {}, attempts: 1, storageError: null });
-    expect(none.options).toEqual({ attempts: 1 });
+    expect(none.options).toEqual({ attempts: 1, generations: 1 });
   });
   test("refunded row costs 0 (credit returned, no image billed)", () => {
     const r = refundedRow({ code: "blocked", latencyMs: 5, options: {}, attempts: 1 });

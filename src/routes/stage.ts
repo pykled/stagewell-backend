@@ -80,7 +80,7 @@ import {
 } from "../lib/gemini";
 import { readImageDimensions } from "../lib/image-dims";
 import { straightenImage, type StraightenInfo } from "../lib/straighten";
-import { checkStructure, type StructureCheckResult } from "../lib/structure-check";
+import { checkStructure, JUDGE_TIMEOUT_MS_DEFAULT, type StructureCheckResult } from "../lib/structure-check";
 import { SlidingWindowLimiter, InflightLimiter, IpHeaderReporter, resolveClientIp, type TrustIpHeader } from "../lib/ratelimit";
 import { fingerprint } from "../lib/redact";
 import { policyForPlan, effectivePlan, type PlanRow } from "../lib/plan";
@@ -284,27 +284,73 @@ export function costCentsFromUsage(usage: GeminiUsage | undefined, size: ImageSi
   return Number.isFinite(c) && c >= 0 ? c : generationCostCents(size);
 }
 
+/** gemini-2.5-flash list price (USD / 1M tokens), used for the judge when no env override is set. */
+export const JUDGE_PRICES_DEFAULT: TokenPrices = { inputUsdPerM: 0.3, outputUsdPerM: 2.5 };
+
+export function judgePricesFromEnv(e: { STAGE_JUDGE_PRICE_INPUT_USD_PER_M?: string; STAGE_JUDGE_PRICE_OUTPUT_USD_PER_M?: string } = env): TokenPrices {
+  return tokenPricesFromEnv({ GEMINI_PRICE_INPUT_USD_PER_M: e.STAGE_JUDGE_PRICE_INPUT_USD_PER_M, GEMINI_PRICE_OUTPUT_USD_PER_M: e.STAGE_JUDGE_PRICE_OUTPUT_USD_PER_M }) ?? JUDGE_PRICES_DEFAULT;
+}
+
+const finiteCount = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0);
+
+/** Unrounded cents for token counts at `prices`; null when the counts say nothing. */
+function tokenCostCents(usage: GeminiUsage | undefined, prices: TokenPrices | null): number | null {
+  if (!usage || !prices) return null;
+  const prompt = finiteCount(usage.promptTokenCount);
+  const output = finiteCount(usage.candidatesTokenCount);
+  if (prompt === 0 && output === 0) return null;
+  const c = ((prompt * prices.inputUsdPerM + output * prices.outputUsdPerM) / 1_000_000) * 100;
+  return Number.isFinite(c) && c >= 0 ? c : null;
+}
+
+function sumUsage(us: Array<GeminiUsage | undefined>): { prompt_tokens: number; output_tokens: number; total_tokens: number } {
+  const t = { prompt_tokens: 0, output_tokens: 0, total_tokens: 0 };
+  for (const u of us) {
+    if (!u) continue;
+    t.prompt_tokens += finiteCount(u.promptTokenCount);
+    t.output_tokens += finiteCount(u.candidatesTokenCount);
+    t.total_tokens += finiteCount(u.totalTokenCount);
+  }
+  return t;
+}
+
+/**
+ * The success row. Checker r1 MED-4: a request the structure judge retried made
+ * two image generations and up to two judge calls; `cost_cents` is the sum of all
+ * of them (each generation by its token usage when priced, else its size estimate;
+ * each judge call by its token usage), rounded once. `options.generations` is the
+ * number of delivered-quality image generations, which the daily guard seed uses.
+ * `usage` (single generation) is kept for older callers.
+ */
 export function successRow(a: {
   latencyMs: number; size: ImageSize; options: Record<string, unknown>; attempts: number; storageError: string | null;
-  usage?: GeminiUsage; prices?: TokenPrices | null;
+  usage?: GeminiUsage; imageUsages?: Array<GeminiUsage | undefined>; judgeUsages?: Array<GeminiUsage | undefined>;
+  prices?: TokenPrices | null; judgePrices?: TokenPrices | null;
 }) {
   const prices = a.prices === undefined ? tokenPricesFromEnv() : a.prices;
-  const options: Record<string, unknown> = { ...a.options, attempts: a.attempts };
-  if (a.usage) {
-    options.usage = { prompt_tokens: a.usage.promptTokenCount ?? 0, output_tokens: a.usage.candidatesTokenCount ?? 0, total_tokens: a.usage.totalTokenCount ?? 0 };
+  const judgePrices = a.judgePrices === undefined ? judgePricesFromEnv() : a.judgePrices;
+  const gens = a.imageUsages && a.imageUsages.length > 0 ? a.imageUsages : [a.usage];
+  const judges = a.judgeUsages ?? [];
+  const options: Record<string, unknown> = { ...a.options, attempts: a.attempts, generations: gens.length };
+  if (gens.some(Boolean)) {
+    options.usage = sumUsage(gens);
     options.cost_basis = prices ? "usage" : "size_estimate";
   }
+  if (judges.some(Boolean)) options.judge_usage = sumUsage(judges);
+  let cents = 0;
+  for (const u of gens) cents += tokenCostCents(u, prices) ?? geminiGuard.costFor(a.size) * 100;
+  for (const u of judges) cents += tokenCostCents(u, judgePrices) ?? 0;
+  const rounded = Math.round(cents);
   return {
     status: "succeeded" as const,
     latency_ms: a.latencyMs,
     output_size: a.size,
-    cost_cents: costCentsFromUsage(a.usage, a.size, prices),
+    cost_cents: Number.isFinite(rounded) && rounded >= 0 ? rounded : generationCostCents(a.size) * gens.length,
     options,
     error: a.storageError,
   };
 }
 
-/** A refunded generation returned the credit and billed no image: cost 0. */
 export function refundedRow(a: { code: string; latencyMs: number; options: Record<string, unknown>; attempts: number | undefined }) {
   return {
     status: "refunded" as const,
@@ -345,6 +391,10 @@ export interface GuardedGeneration {
   result: Awaited<ReturnType<typeof generateStagedImage>>;
   /** Total Gemini image attempts across the first run and the retry. */
   attempts: number;
+  /** usageMetadata of every SUCCESSFUL image generation (1, or 2 after a retry): all are billed. */
+  imageUsages: Array<GeminiUsage | undefined>;
+  /** usageMetadata of every judge call that returned one. */
+  judgeUsages: Array<GeminiUsage | undefined>;
   check: {
     enabled: boolean;
     first: StructureCheckResult | null;
@@ -359,6 +409,48 @@ export interface GuardedGeneration {
 /** Time the judge + a retry need before the request deadline; below this the check is skipped. */
 export const STRUCTURE_CHECK_MIN_REMAINING_MS = 25_000;
 export const STRUCTURE_RETRY_MIN_REMAINING_MS = 40_000;
+/** Time kept back from the request deadline for storage + watermarking after a judge call. */
+export const JUDGE_DEADLINE_MARGIN_MS = 5_000;
+/** A judge call with less than this to run is pointless; it is skipped instead. */
+export const JUDGE_MIN_TIMEOUT_MS = 2_000;
+
+/** Checker r1 MED-5: each judge call gets min(JUDGE_TIMEOUT_MS_DEFAULT, deadline - now - margin). */
+export function judgeTimeoutMs(deadlineAt: number, now: number): number {
+  return Math.min(JUDGE_TIMEOUT_MS_DEFAULT, deadlineAt - now - JUDGE_DEADLINE_MARGIN_MS);
+}
+
+/**
+ * Fixed phrases the retry prompt may carry. Checker r1 LOW-1: the judge's
+ * `changes` are model output (and a photo can contain text), so they never go
+ * into the image prompt verbatim; each issue only selects phrases from here.
+ */
+const RETRY_VOCAB: Array<[RegExp, string]> = [
+  [/\bdoor|doorway|entry|opening\b/i, "a door or doorway was added, removed or moved"],
+  [/\bwindow|glass|skylight\b/i, "a window was added, removed, resized or moved"],
+  [/\bceiling|beam|soffit|vault/i, "the ceiling shape or height changed"],
+  [/\bwall|partition|alcove|niche/i, "a wall was added, removed or moved"],
+  [/\bcamera|angle|perspective|framing|frame|crop|zoom|viewpoint|lens|field of view|wider|narrower|tilt/i, "the camera position, angle or framing changed"],
+  [/\bfloor|tile|plank|carpet|level|\bstep|stair/i, "the floor, steps or stairs changed"],
+  [/\bfireplace|mantel|hearth/i, "the fireplace changed"],
+  [/\bcabinet|counter|island|built-in|built in|shel(f|v)|closet/i, "built-in cabinets, counters, shelving or closets changed"],
+  [/\b(light fixture|chandelier|pendant|sconce|recessed|vent|outlet|switch|radiator)/i, "fixed fittings such as lights, vents or outlets changed"],
+];
+const RETRY_GENERIC = "walls, windows, doors, ceiling or camera framing were changed";
+
+export function retryFeedbackFromIssues(issues: readonly string[]): string {
+  const out: string[] = [];
+  for (const raw of issues.slice(0, 6)) {
+    const issue = String(raw).slice(0, 200);
+    for (const [re, phrase] of RETRY_VOCAB) {
+      if (!re.test(issue)) continue;
+      const side = /\bleft\b/i.test(issue) ? " (left side)" : /\bright\b/i.test(issue) ? " (right side)" : "";
+      const p = phrase + side;
+      if (!out.includes(p)) out.push(p);
+      break;
+    }
+  }
+  return out.length ? out.slice(0, 5).join("; ") : RETRY_GENERIC;
+}
 
 /**
  * Run the image model, then the structure judge; when the judge is confident the
@@ -391,7 +483,13 @@ export async function generateWithStructureGuard(
   const now = deps.now ?? Date.now;
 
   const first = await generate({ imageBase64: args.imageBase64, mimeType: args.mimeType, prompt: args.buildPrompt(), size: args.size, deadlineAt: args.deadlineAt });
-  const out: GuardedGeneration = { result: first, attempts: first.attempts, check: { enabled, first: null, retried: false, second: null, kept: 1, skipped: null } };
+  const out: GuardedGeneration = {
+    result: first,
+    attempts: first.attempts,
+    imageUsages: [first.usage],
+    judgeUsages: [],
+    check: { enabled, first: null, retried: false, second: null, kept: 1, skipped: null },
+  };
   if (!enabled) {
     out.check.skipped = "disabled";
     return out;
@@ -401,11 +499,26 @@ export async function generateWithStructureGuard(
     return out;
   }
   const before = { base64: args.imageBase64, mimeType: args.mimeType };
-  out.check.first = await check({ before, after: { base64: first.imageBase64, mimeType: first.mimeType }, declutter: args.declutterOnly });
-  if (out.check.first.verdict !== "fail" || !retryAllowed) return out;
+  // Checker r1 LOW-2 + MED-5: a judge call is fail-open even if it throws, and
+  // its timeout never runs past the request deadline (minus a margin).
+  const judge = async (after: { base64: string; mimeType: string }): Promise<StructureCheckResult | null> => {
+    const timeoutMs = judgeTimeoutMs(args.deadlineAt, now());
+    if (timeoutMs < JUDGE_MIN_TIMEOUT_MS) return null;
+    const started = Date.now();
+    let r: StructureCheckResult;
+    try {
+      r = await check({ before, after, declutter: args.declutterOnly }, { timeoutMs });
+    } catch {
+      r = { verdict: "unknown", issues: [], error: "check_threw", model: "", latencyMs: Date.now() - started };
+    }
+    if (r.usage) out.judgeUsages.push(r.usage);
+    return r;
+  };
+  out.check.first = await judge({ base64: first.imageBase64, mimeType: first.mimeType });
+  if (!out.check.first || out.check.first.verdict !== "fail" || !retryAllowed) return out;
   if (args.deadlineAt - now() < STRUCTURE_RETRY_MIN_REMAINING_MS) return out;
 
-  const feedback = out.check.first.issues.join("; ") || "walls, windows, doors, ceiling or camera framing were changed";
+  const feedback = retryFeedbackFromIssues(out.check.first.issues);
   let second;
   try {
     second = await generate({ imageBase64: args.imageBase64, mimeType: args.mimeType, prompt: args.buildPrompt(feedback), size: args.size, deadlineAt: args.deadlineAt });
@@ -417,11 +530,10 @@ export async function generateWithStructureGuard(
   }
   out.check.retried = true;
   out.attempts += second.attempts;
+  out.imageUsages.push(second.usage);
   // Judge the retry too (cheap) so the row records it; the retry is returned
   // either way: it carried explicit feedback, and we have no better signal.
-  if (args.deadlineAt - now() >= 8_000) {
-    out.check.second = await check({ before, after: { base64: second.imageBase64, mimeType: second.mimeType }, declutter: args.declutterOnly });
-  }
+  out.check.second = await judge({ base64: second.imageBase64, mimeType: second.mimeType });
   out.result = second;
   out.check.kept = 2;
   return out;
@@ -431,6 +543,23 @@ export async function generateWithStructureGuard(
 export function structureCheckRow(g: GuardedGeneration["check"]): Record<string, unknown> {
   const fold = (r: StructureCheckResult | null) => (r ? { verdict: r.verdict, issues: r.issues.slice(0, 4).map((i) => i.slice(0, 120)), error: r.error, ms: r.latencyMs, usage: r.usage ? { prompt_tokens: r.usage.promptTokenCount ?? 0, output_tokens: r.usage.candidatesTokenCount ?? 0 } : undefined } : null);
   return { enabled: g.enabled, skipped: g.skipped, first: fold(g.first), retried: g.retried, second: fold(g.second), kept: g.kept };
+}
+
+/**
+ * What the image model sees vs what is stored as the "before" (Checker r1 MED-2).
+ * The model gets the straightened copy when one was produced; storage always
+ * gets the raw upload, byte for byte.
+ */
+export function stagingSources<M extends string>(
+  raw: Buffer,
+  rawMime: M,
+  straightened: { buf: Buffer; mimeType: string | null; info: { applied: boolean } },
+): { model: { buf: Buffer; mimeType: M }; persistedBefore: { buf: Buffer; mimeType: M } } {
+  const applied = straightened.info.applied;
+  return {
+    model: { buf: applied ? straightened.buf : raw, mimeType: applied && straightened.mimeType ? (straightened.mimeType as M) : rawMime },
+    persistedBefore: { buf: raw, mimeType: rawMime },
+  };
 }
 
 /** Compact record of the straightening step for `generations.options` and the response. */
@@ -467,8 +596,13 @@ export function seedCountsFromRows(rows: GenerationSeedRow[]): { requests: numbe
     const a = Number(opt.attempts);
     attempts += Number.isInteger(a) && a > 0 ? a : 1;
     if (r.status === "succeeded") {
-      requests += 1;
-      costUsd += geminiGuard.costFor(r.output_size === "2K" ? "2K" : "1K");
+      // Checker r1 MED-4: the live guard records one success (request + cost) per
+      // image generation, and a structure retry makes two. Rows without
+      // `options.generations` predate the retry and made one.
+      const g = Number(opt.generations);
+      const gens = Number.isInteger(g) && g >= 1 && g <= 4 ? g : 1;
+      requests += gens;
+      costUsd += gens * geminiGuard.costFor(r.output_size === "2K" ? "2K" : "1K");
     }
   }
   return { requests, attempts, costUsd };
@@ -881,11 +1015,13 @@ stageRouter.post("/", async (c) => {
 
     // ── 9c. Deterministic straightening (never generative; fail-open) ─────────
     // A tilted / keystoned source makes the image model re-frame the room, so
-    // the roll is removed BEFORE Gemini sees the photo. The straightened bytes
-    // become the stored "before" too, so before/after line up on the share page.
+    // the roll is removed BEFORE Gemini sees the photo. The straightened copy is
+    // ONLY the model input: the stored "before" stays the raw upload (Checker r1
+    // MED-2, AB 723 "unaltered original").
     const straightened = await straightenImage(buf, { mode: env.STAGE_STRAIGHTEN });
-    const srcBuf = straightened.info.applied ? straightened.buf : buf;
-    const srcMime = straightened.info.applied && straightened.mimeType ? (straightened.mimeType as typeof mimeType) : mimeType;
+    const sources = stagingSources(buf, mimeType, straightened);
+    const srcBuf = sources.model.buf;
+    const srcMime = sources.model.mimeType;
     if (straightened.info.applied) {
       console.log(`[Stage] straightened user=${user.id} req=${requestId} roll=${straightened.info.rollDeg} keystone=${straightened.info.keystoneEdgeDeg} keep=${straightened.info.keep} ms=${straightened.info.ms}`);
     }
@@ -957,7 +1093,7 @@ stageRouter.post("/", async (c) => {
       listingId,
       roomType: fields.room_type,
       style: fields.style,
-      before: { buf: srcBuf, mimeType: srcMime },
+      before: sources.persistedBefore,
       after: { buf: afterBuf, mimeType: afterMime },
     });
 
@@ -976,6 +1112,8 @@ stageRouter.post("/", async (c) => {
         attempts: guarded?.attempts ?? result.attempts,
         storageError: persisted.status === "ready" ? null : `storage:${persisted.error}`.slice(0, 200),
         usage: result.usage,
+        imageUsages: guarded?.imageUsages,
+        judgeUsages: guarded?.judgeUsages,
       });
       let { error: updErr } = await admin.from("generations").update(row).eq("id", generationId);
       if (updErr) {
