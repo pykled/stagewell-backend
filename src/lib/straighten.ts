@@ -480,8 +480,12 @@ export async function straightenImage(input: Buffer, options: StraightenOptions 
     const L = { ...STRAIGHTEN_LIMITS, ...(options.limits ?? {}) };
     const img: Sharp = sharp(input, { failOn: "error", limitInputPixels: L.MAX_PIXELS * 4 }).rotate();
     const meta = await img.metadata();
-    const w = meta.width ?? 0;
-    const h = meta.height ?? 0;
+    // metadata() reports the STORED size, before .rotate() auto-orients. EXIF
+    // orientations 5-8 transpose the image, so swap to the displayed size
+    // (Checker r1 MED-1: the warp walked the oriented buffer with the wrong stride).
+    const transposed = (meta.orientation ?? 1) >= 5 && (meta.orientation ?? 1) <= 8;
+    const w = (transposed ? meta.height : meta.width) ?? 0;
+    const h = (transposed ? meta.width : meta.height) ?? 0;
     if (!w || !h) return { buf: input, mimeType: null, info: base("error") };
     if (w * h > L.MAX_PIXELS) return { buf: input, mimeType: null, info: base("too_large", { width: w, height: h }) };
 
@@ -502,7 +506,9 @@ export async function straightenImage(input: Buffer, options: StraightenOptions 
     const keep = cropKeep(c, w, h);
     if (keep < L.MIN_KEEP) return { buf: input, mimeType: null, info: base("crop_too_large", { ...common, keep: round2(keep) }) };
 
-    const { data: rgb } = await img.clone().removeAlpha().toColourspace("srgb").raw().toBuffer({ resolveWithObject: true });
+    const { data: rgb, info: ri } = await img.clone().removeAlpha().toColourspace("srgb").raw().toBuffer({ resolveWithObject: true });
+    // Belt and braces: the warp must use the dimensions of the buffer it walks.
+    if (ri.width !== w || ri.height !== h || ri.channels !== 3) return { buf: input, mimeType: null, info: base("error", common) };
     const warped = warpRgb(new Uint8Array(rgb.buffer, rgb.byteOffset, rgb.byteLength), w, h, c, keep);
     const out = await sharp(Buffer.from(warped.data.buffer, warped.data.byteOffset, warped.data.byteLength), { raw: { width: warped.width, height: warped.height, channels: 3 } })
       .jpeg({ quality: options.jpegQuality ?? 92, mozjpeg: true })

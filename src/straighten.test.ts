@@ -173,3 +173,52 @@ describe("straighten: pure pieces", () => {
     expect(out.data.every((v) => v === 200)).toBe(true);
   });
 });
+
+// Checker r1 MED-1: phone JPEGs carry EXIF orientation; metadata() reports the
+// pre-rotation size, so orientations 5-8 used to warp with a swapped stride.
+describe("straighten: EXIF orientation 1-8 is honoured (no scrambling)", () => {
+  // Stored-pixel transform that makes `sharp(stored).withMetadata({orientation:n}).rotate()` show the display image.
+  const storeFor: Record<number, (s: sharp.Sharp) => sharp.Sharp> = {
+    1: (s) => s,
+    2: (s) => s.flop(),
+    3: (s) => s.rotate(180),
+    4: (s) => s.flip(),
+    5: (s) => s.rotate(90).flip(),
+    6: (s) => s.rotate(270),
+    7: (s) => s.rotate(90).flop(),
+    8: (s) => s.rotate(90),
+  };
+
+  async function meanAbsDiff(a: Buffer, b: Buffer): Promise<number> {
+    const ra = await sharp(a).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+    const rb = await sharp(b).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+    expect(rb.info.width).toBe(ra.info.width);
+    expect(rb.info.height).toBe(ra.info.height);
+    let d = 0;
+    for (let i = 0; i < ra.data.length; i++) d += Math.abs(ra.data[i] - rb.data[i]);
+    return d / ra.data.length;
+  }
+
+  for (const [w, h] of [[1200, 900], [900, 1200]] as const) {
+    test(`${w}x${h} display, tilted 2.5°: every orientation matches the upright result`, async () => {
+      const display = await rotated(await roomImage(w, h), 2.5);
+      const ref = await straightenImage(display, { mode: "roll" });
+      expect(ref.info.applied).toBe(true);
+      for (let n = 1; n <= 8; n++) {
+        const stored = await storeFor[n](sharp(display)).jpeg({ quality: 95 }).toBuffer();
+        const tagged = await sharp(stored).withMetadata({ orientation: n }).jpeg({ quality: 95 }).toBuffer();
+        // sanity: the fixture really displays as `display`
+        expect(await meanAbsDiff(await sharp(tagged).rotate().jpeg().toBuffer(), display)).toBeLessThan(6);
+        const res = await straightenImage(tagged, { mode: "roll" });
+        expect({ n, applied: res.info.applied }).toEqual({ n, applied: true });
+        // the estimate sees re-encoded pixels, so allow a 1-2 px difference in the crop
+        expect({ n, dw: Math.abs(res.info.width - ref.info.width) <= 2, dh: Math.abs(res.info.height - ref.info.height) <= 2 }).toEqual({ n, dw: true, dh: true });
+        const resized = await sharp(res.buf).resize(ref.info.width, ref.info.height, { fit: "fill" }).jpeg().toBuffer();
+        const diff = await meanAbsDiff(resized, ref.buf);
+        expect({ n, scrambled: diff > 8 }).toEqual({ n, scrambled: false });
+        // output carries no stale orientation tag
+        expect((await sharp(res.buf).metadata()).orientation ?? 1).toBe(1);
+      }
+    });
+  }
+});
