@@ -69,7 +69,7 @@ const STYLE_LABELS: Record<RoomStyle, string> = {
 
 const FURNITURE_BY_ROOM: Record<RoomType, string> = {
   bedroom:
-    "Queen/king bed with stylish bedding centered against the main wall, two nightstands with elegant table lamps, a decorative headboard, tasteful wall art above the bed, a cozy throw blanket",
+    "Queen/king bed with stylish bedding against the main wall, two nightstands with elegant table lamps, a decorative headboard, a cozy throw blanket, wall art only on bare wall. If a window is on the wall behind the bed, the headboard sits below the window sill and the window, its frame and its blinds stay fully visible above it: no art, mirror or panel in its place",
   "living-room":
     "Comfortable sofa with accent pillows, coffee table with decorative items, accent chair, floor lamp, gallery wall or large statement art piece, floating shelves with curated decor",
   kitchen:
@@ -90,12 +90,15 @@ const FURNITURE_BY_ROOM: Record<RoomType, string> = {
  */
 const PRESERVE_BLOCK = `THIS IS A PHOTO EDIT, NOT A NEW RENDER. The output must be the SAME PHOTOGRAPH with only movable furniture and decor changed.
 
+BEFORE EDITING, take inventory of the input photo: count its windows, its doors and openings, and its ceiling fixtures (recessed lights, light fixtures, fans, smoke detectors, vents), and note where each wall, corner and slope meets the edges of the frame. The output must have exactly the same counts, in the same places.
+
 NON-NEGOTIABLE - THE BUILDING AND THE CAMERA DO NOT CHANGE:
-- Same camera: identical viewpoint, lens, focal length, framing, crop, aspect ratio and horizon. Do NOT straighten, rotate, zoom, re-center, re-crop or widen the view. If the photo is tilted or distorted, the result is tilted or distorted in exactly the same way.
+- Same camera: identical viewpoint, lens, focal length, framing, crop, aspect ratio and horizon. Do NOT straighten, rotate, zoom, re-center, re-crop or widen the view. If the photo is tilted or distorted, the result is tilted or distorted in exactly the same way. A wide-angle phone photo stays wide-angle: the same amount of ceiling, floor and side walls stays visible, and every corner, door frame and window stays at the same spot in the frame. Do not make the composition more centered or symmetric, and do not correct lens distortion or converging lines.
 - Same walls: every wall stays in its exact position, length, angle and height, including sloped, angled or half walls, knee walls, soffits, bulkheads, stair undersides, alcoves, nooks, niches and chimney breasts. Same paint color and texture.
-- Same windows: same number, size, position, frame, sill, blinds or coverings, and the same view outside. Never add, remove, enlarge or move a window.
+- Same windows: same number, size, position, frame, sill, blinds or coverings, and the same view outside. Never add, remove, enlarge or move a window. A window with closed blinds is still a window: keep the blinds and the window exactly as they are.
+- Wall art, mirrors, shelves, headboards and furniture never cover, replace or fill a window, door or opening; they go on bare wall or below a window sill.
 - Same doors and openings: same number, position, size, swing, trim and hardware. Never add, remove, move or close a door, doorway, closet, archway or pass-through.
-- Same ceiling: same height, slope, beams, vaults, soffits, recessed lights, fans, vents and smoke detectors.
+- Same ceiling: same height, slope, beams, vaults, soffits, recessed lights, fans, vents and smoke detectors. Do not add a ceiling fixture that is not in the photo (no new smoke detector, light, fan, vent or sprinkler) and do not remove one that is.
 - Same floor: same material, color, plank or tile direction, thresholds, steps and level changes.
 - Same permanent elements: built-ins, cabinets, counters, columns, stairs, railings, fireplaces, radiators, outlets, switches, trim, molding and baseboards stay exactly where they are.
 - If the room is awkward, cramped, irregular or oddly angled, keep it that way. Never simplify, square off, enlarge, idealize or "fix" the architecture.

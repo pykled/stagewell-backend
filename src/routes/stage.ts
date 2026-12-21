@@ -284,8 +284,11 @@ export function costCentsFromUsage(usage: GeminiUsage | undefined, size: ImageSi
   return Number.isFinite(c) && c >= 0 ? c : generationCostCents(size);
 }
 
-/** gemini-2.5-flash list price (USD / 1M tokens), used for the judge when no env override is set. */
-export const JUDGE_PRICES_DEFAULT: TokenPrices = { inputUsdPerM: 0.3, outputUsdPerM: 2.5 };
+/**
+ * Judge price (USD / 1M tokens) when no env override is set. Round 3: the judge runs on
+ * the image model by default (gemini-3.1-flash-image text rates: $0.50 in, $3 out).
+ */
+export const JUDGE_PRICES_DEFAULT: TokenPrices = { inputUsdPerM: 0.5, outputUsdPerM: 3 };
 
 export function judgePricesFromEnv(e: { STAGE_JUDGE_PRICE_INPUT_USD_PER_M?: string; STAGE_JUDGE_PRICE_OUTPUT_USD_PER_M?: string } = env): TokenPrices {
   return tokenPricesFromEnv({ GEMINI_PRICE_INPUT_USD_PER_M: e.STAGE_JUDGE_PRICE_INPUT_USD_PER_M, GEMINI_PRICE_OUTPUT_USD_PER_M: e.STAGE_JUDGE_PRICE_OUTPUT_USD_PER_M }) ?? JUDGE_PRICES_DEFAULT;
@@ -425,6 +428,8 @@ export function judgeTimeoutMs(deadlineAt: number, now: number): number {
  * into the image prompt verbatim; each issue only selects phrases from here.
  */
 const RETRY_VOCAB: Array<[RegExp, string]> = [
+  // Round 3: fittings first, so "ceiling fixture count changed" / "smoke detector added" is not read as a ceiling-shape change.
+  [/\b(fixture|light fixture|chandelier|pendant|sconce|recessed|vent|outlet|switch|radiator|smoke|detector|sprinkler|fan\b)/i, "fixed fittings such as lights, vents, smoke detectors or outlets were added or removed"],
   [/\bdoor|doorway|entry|opening\b/i, "a door or doorway was added, removed or moved"],
   [/\bwindow|glass|skylight\b/i, "a window was added, removed, resized or moved"],
   [/\bceiling|beam|soffit|vault/i, "the ceiling shape or height changed"],
@@ -433,7 +438,6 @@ const RETRY_VOCAB: Array<[RegExp, string]> = [
   [/\bfloor|tile|plank|carpet|level|\bstep|stair/i, "the floor, steps or stairs changed"],
   [/\bfireplace|mantel|hearth/i, "the fireplace changed"],
   [/\bcabinet|counter|island|built-in|built in|shel(f|v)|closet/i, "built-in cabinets, counters, shelving or closets changed"],
-  [/\b(light fixture|chandelier|pendant|sconce|recessed|vent|outlet|switch|radiator)/i, "fixed fittings such as lights, vents or outlets changed"],
 ];
 const RETRY_GENERIC = "walls, windows, doors, ceiling or camera framing were changed";
 
@@ -539,9 +543,27 @@ export async function generateWithStructureGuard(
   return out;
 }
 
+/** One judge result for the log line: `pass`, `fail`, `unknown(http_404)`. Error classes only, never issue text. */
+function verdictWithError(r: StructureCheckResult | null): string {
+  if (!r) return "-";
+  return r.error ? `${r.verdict}(${r.error})` : r.verdict;
+}
+
+/** The `structure=` field of the `[Stage] ok` log line (round 3: the error class was hidden). */
+export function structureLogField(g: GuardedGeneration["check"] | undefined | null): string {
+  if (!g) return "-";
+  if (!g.first) return g.skipped ?? "-";
+  return verdictWithError(g.first) + (g.retried ? `>retry:${verdictWithError(g.second)}` : "");
+}
+
+/** `structure_check` in the API response: verdict + error class only (no issue text, no user data). */
+export function structureCheckResponse(g: GuardedGeneration["check"]): { verdict: StructureCheckResult["verdict"] | null; retried: boolean; kept: 1 | 2; error: string | null } {
+  return { verdict: g.first?.verdict ?? null, retried: g.retried, kept: g.kept, error: g.first?.error ?? null };
+}
+
 /** Compact record of the guard for `generations.options` (no image data, bounded strings). */
 export function structureCheckRow(g: GuardedGeneration["check"]): Record<string, unknown> {
-  const fold = (r: StructureCheckResult | null) => (r ? { verdict: r.verdict, issues: r.issues.slice(0, 4).map((i) => i.slice(0, 120)), error: r.error, ms: r.latencyMs, usage: r.usage ? { prompt_tokens: r.usage.promptTokenCount ?? 0, output_tokens: r.usage.candidatesTokenCount ?? 0 } : undefined } : null);
+  const fold = (r: StructureCheckResult | null) => (r ? { verdict: r.verdict, issues: r.issues.slice(0, 4).map((i) => i.slice(0, 120)), error: r.error, ...(r.fallbackFrom ? { fallback_from: r.fallbackFrom, model: r.model } : {}), ms: r.latencyMs, usage: r.usage ? { prompt_tokens: r.usage.promptTokenCount ?? 0, output_tokens: r.usage.candidatesTokenCount ?? 0 } : undefined } : null);
   return { enabled: g.enabled, skipped: g.skipped, first: fold(g.first), retried: g.retried, second: fold(g.second), kept: g.kept };
 }
 
@@ -1125,7 +1147,7 @@ stageRouter.post("/", async (c) => {
       }
     }
     const chk = guarded?.check;
-    console.log(`[Stage] ok user=${user.id} req=${requestId} image=${imageId} plan=${plan} size=${result.sizeRequested} attempts=${guarded?.attempts ?? result.attempts} structure=${chk?.first?.verdict ?? chk?.skipped ?? "-"}${chk?.retried ? `>retry:${chk.second?.verdict ?? "-"}` : ""} straighten=${straightened.info.applied ? straightened.info.rollDeg : straightened.info.reason} watermark=${policy.watermark} storage=${persisted.status} gemini_ms=${result.latencyMs} total_ms=${latencyMs}`);
+    console.log(`[Stage] ok user=${user.id} req=${requestId} image=${imageId} plan=${plan} size=${result.sizeRequested} attempts=${guarded?.attempts ?? result.attempts} structure=${structureLogField(chk)} straighten=${straightened.info.applied ? straightened.info.rollDeg : straightened.info.reason} watermark=${policy.watermark} storage=${persisted.status} gemini_ms=${result.latencyMs} total_ms=${latencyMs}`);
 
     // Free tier: the response carries watermarked bytes (storage keeps the clean copy for the share page).
     const wm = await watermarkForResponse(afterBuf, afterMime, policy.watermark);
@@ -1143,7 +1165,7 @@ stageRouter.post("/", async (c) => {
       model: result.model,
       latency_ms: latencyMs,
       preprocess: { straighten: straightenRow(straightened.info) },
-      structure_check: guarded ? { verdict: guarded.check.first?.verdict ?? null, retried: guarded.check.retried, kept: guarded.check.kept } : null,
+      structure_check: guarded ? structureCheckResponse(guarded.check) : null,
       storage:
         persisted.status === "ready"
           ? { status: "ready", before_path: persisted.beforePath, after_path: persisted.afterPath, listing_id: persisted.listingId }

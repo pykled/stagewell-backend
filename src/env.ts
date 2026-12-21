@@ -57,8 +57,12 @@ const envSchema = z.object({
   STAGE_STRUCTURE_CHECK: z.enum(["on", "off"]).catch("on"),
   /** Regenerate once (with the judge's findings in the prompt) when the check fails. */
   STAGE_STRUCTURE_RETRY: z.enum(["0", "1"]).catch("1"),
-  /** Vision model for the structure check (same key). Text-only output, ~$0.001 per check. */
-  GEMINI_JUDGE_MODEL: z.string().min(1).catch("gemini-2.5-flash"),
+  /**
+   * Vision model for the structure check (same key, text-only output). Unset → the image
+   * model (GEMINI_MODEL). Round 3: the old default gemini-2.5-flash was shut down by Google
+   * on 2026-12-01; a set model that 404s falls back to GEMINI_MODEL.
+   */
+  GEMINI_JUDGE_MODEL: z.string().min(1).optional().catch(undefined),
 
   // Gemini spend guard (lib/gemini-guard.ts). Counters reset at 00:00 UTC.
   /** Successful generations per day. Failed / refunded attempts do not count here (Checker MED-1). */
@@ -137,7 +141,7 @@ const envSchema = z.object({
   GEMINI_PRICE_OUTPUT_USD_PER_M: z.string().regex(/^\d+(\.\d+)?$/).optional().catch(undefined),
   /**
    * Token prices (USD per million) for the structure judge (STAGE_JUDGE_MODEL). Unset →
-   * the gemini-2.5-flash list price in routes/stage.ts (JUDGE_PRICES_DEFAULT).
+   * the image model's text-token list price in routes/stage.ts (JUDGE_PRICES_DEFAULT).
    */
   STAGE_JUDGE_PRICE_INPUT_USD_PER_M: z.string().regex(/^\d+(\.\d+)?$/).optional().catch(undefined),
   STAGE_JUDGE_PRICE_OUTPUT_USD_PER_M: z.string().regex(/^\d+(\.\d+)?$/).optional().catch(undefined),
