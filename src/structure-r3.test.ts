@@ -39,6 +39,17 @@ describe("parseJudgeAnswer: counts are hard evidence", () => {
     expect(parseJudgeAnswer(JSON.stringify({ ...GOOD, walls_preserved: false }))!.preserved).toBe(false);
     expect(parseJudgeAnswer(JSON.stringify({ ...GOOD, built_ins_preserved: false }))!.preserved).toBe(false);
   });
+  test("12-17 failure: sloped area shrank (25% → 6%) or a recess added (wall faces 4 → 6) → not preserved", () => {
+    const shrank = parseJudgeAnswer(JSON.stringify({ ...GOOD, sloped_percent_before: 25, sloped_percent_after: 6 }))!;
+    expect(shrank.preserved).toBe(false);
+    expect(shrank.changes[0]).toBe("sloped wall area changed from about 25% to 6% of the photo");
+    expect(parseJudgeAnswer(JSON.stringify({ ...GOOD, wall_faces_before: 4, wall_faces_after: 6 }))!.changes[0]).toBe("wall face count changed from 4 to 6");
+    expect(retryFeedbackFromIssues([shrank.changes[0]!])).toBe("a wall was added, removed or moved");
+  });
+  test("sloped estimate noise (20% vs 25%, 3% vs 0%) is not a change", () => {
+    expect(parseJudgeAnswer(JSON.stringify({ ...GOOD, sloped_percent_before: 25, sloped_percent_after: 20 }))!.preserved).toBe(true);
+    expect(parseJudgeAnswer(JSON.stringify({ ...GOOD, sloped_percent_before: 3, sloped_percent_after: 0 }))!.preserved).toBe(true);
+  });
   test("all equal → preserved; non-integer counts are ignored, not fatal", () => {
     expect(parseJudgeAnswer(JSON.stringify(GOOD))!.preserved).toBe(true);
     expect(parseJudgeAnswer(JSON.stringify({ ...GOOD, windows_after: "one" }))!.preserved).toBe(true);

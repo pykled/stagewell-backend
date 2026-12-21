@@ -76,6 +76,10 @@ const RESPONSE_SCHEMA = {
     doors_after: COUNT_FIELD("doors, doorways, closet openings and pass-throughs in the SECOND image"),
     ceiling_fixtures_before: COUNT_FIELD("ceiling fixtures (recessed lights, light fixtures, fans, smoke detectors, vents, sprinklers) in the FIRST image"),
     ceiling_fixtures_after: COUNT_FIELD("ceiling fixtures (recessed lights, light fixtures, fans, smoke detectors, vents, sprinklers) in the SECOND image"),
+    wall_faces_before: COUNT_FIELD("distinct wall faces in the FIRST image: each flat wall face, each sloped or angled surface (stair underside, sloped ceiling, knee wall) and each side of an alcove, niche or bump-out"),
+    wall_faces_after: COUNT_FIELD("distinct wall faces in the SECOND image, counted the same way"),
+    sloped_percent_before: { type: "INTEGER", description: "percent (0-100) of the FIRST image covered by sloped or angled wall/ceiling surfaces" },
+    sloped_percent_after: { type: "INTEGER", description: "percent (0-100) of the SECOND image covered by sloped or angled wall/ceiling surfaces" },
     walls_preserved: { type: "BOOLEAN", description: "true only if every wall plane, slope, soffit, corner and the ceiling shape are the same" },
     built_ins_preserved: { type: "BOOLEAN", description: "true only if built-ins, cabinets, stairs, columns, fireplaces, trim and the floor layout are the same" },
     camera_preserved: { type: "BOOLEAN", description: "true only if the viewpoint, field of view, framing, crop, tilt and lens look the same" },
@@ -83,8 +87,8 @@ const RESPONSE_SCHEMA = {
     changes: { type: "ARRAY", items: { type: "STRING" }, description: "each structural or camera change, one short sentence, empty if none" },
     confidence: { type: "NUMBER", description: "0 to 1, how sure you are of your counts and answers" },
   },
-  required: ["windows_before", "windows_after", "doors_before", "doors_after", "ceiling_fixtures_before", "ceiling_fixtures_after", "walls_preserved", "built_ins_preserved", "camera_preserved", "structure_preserved", "changes", "confidence"],
-  propertyOrdering: ["windows_before", "windows_after", "doors_before", "doors_after", "ceiling_fixtures_before", "ceiling_fixtures_after", "walls_preserved", "built_ins_preserved", "camera_preserved", "structure_preserved", "changes", "confidence"],
+  required: ["windows_before", "windows_after", "doors_before", "doors_after", "ceiling_fixtures_before", "ceiling_fixtures_after", "wall_faces_before", "wall_faces_after", "sloped_percent_before", "sloped_percent_after", "walls_preserved", "built_ins_preserved", "camera_preserved", "structure_preserved", "changes", "confidence"],
+  propertyOrdering: ["windows_before", "windows_after", "doors_before", "doors_after", "ceiling_fixtures_before", "ceiling_fixtures_after", "wall_faces_before", "wall_faces_after", "sloped_percent_before", "sloped_percent_after", "walls_preserved", "built_ins_preserved", "camera_preserved", "structure_preserved", "changes", "confidence"],
 } as const;
 
 export function buildJudgePrompt(declutter: boolean): string {
@@ -94,7 +98,7 @@ Work through this checklist on BOTH images, separately, before you answer:
 1. Count the windows in each image (fully or partly visible). A window with closed blinds, shades or curtains is still a window. If a window became wall art, a mirror, a panel or plain wall, the counts differ.
 2. Count the doors and openings in each image: doors, doorways, closet doors, archways, pass-throughs.
 3. Count the ceiling fixtures in each image: recessed lights, light fixtures, fans, smoke detectors, vents, sprinklers. Look at the whole ceiling, they are small.
-4. Walls and ceiling: same wall planes, corners, sloped or angled walls, soffits, bulkheads, stair undersides, alcoves, ceiling height and slope?
+4. Count the wall faces in each image: each flat wall face, each sloped or angled surface (stair underside, sloped ceiling, knee wall) and each side of an alcove, niche or bump-out. Then estimate what percent of each image is covered by sloped or angled surfaces. Trace the outline of every sloped surface: if it became a flat wall, got smaller, or moved, or if a new alcove, recess or bump-out appeared, the walls changed. Also check soffits, bulkheads, ceiling height and slope.
 5. Permanent elements: built-ins, cabinets, counters, columns, stairs, railings, fireplaces, radiators, trim, floor material and plank direction?
 6. Camera: same viewpoint and field of view? A wide-angle phone photo must stay wide-angle: the same walls, corners and amount of ceiling and floor are visible, and each corner, door frame and window sits at the same place in the frame. A narrower view, a more centered or symmetric composition, a different height, or straightened/rectified perspective beyond a slight rotation is a camera change.
 
@@ -108,7 +112,16 @@ const COUNT_PAIRS: Array<[string, string, string]> = [
   ["windows_before", "windows_after", "window count"],
   ["doors_before", "doors_after", "door or opening count"],
   ["ceiling_fixtures_before", "ceiling_fixtures_after", "ceiling fixture count"],
+  ["wall_faces_before", "wall_faces_after", "wall face count"],
 ];
+
+/**
+ * A sloped/angled area that shrank or grew this much is a wall change (12-17:
+ * the under-stair slope became a small triangle above a flat wall). Absolute
+ * and relative floors keep estimate noise on unchanged rooms from failing.
+ */
+export const SLOPED_MIN_ABS_DELTA = 8;
+export const SLOPED_MIN_REL_DELTA = 0.4;
 
 export interface ParsedJudgeAnswer {
   preserved: boolean;
@@ -132,9 +145,16 @@ export function parseJudgeAnswer(text: string): ParsedJudgeAnswer | null {
   const o = raw as Record<string, unknown>;
   if (typeof o.structure_preserved !== "boolean" || typeof o.camera_preserved !== "boolean") return null;
   const isCount = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0 && v < 100;
+  const isPercent = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 100;
   const countIssues: string[] = [];
   for (const [b, a, label] of COUNT_PAIRS) {
     if (isCount(o[b]) && isCount(o[a]) && o[b] !== o[a]) countIssues.push(`${label} changed from ${o[b]} to ${o[a]}`);
+  }
+  const sb = o.sloped_percent_before;
+  const sa = o.sloped_percent_after;
+  if (isPercent(sb) && isPercent(sa)) {
+    const d = Math.abs(sa - sb);
+    if (d >= SLOPED_MIN_ABS_DELTA && d >= SLOPED_MIN_REL_DELTA * Math.max(sa, sb)) countIssues.push(`sloped wall area changed from about ${sb}% to ${sa}% of the photo`);
   }
   const modelChanges = Array.isArray(o.changes) ? o.changes.filter((c): c is string => typeof c === "string").map((c) => redact(c).slice(0, 160)) : [];
   const changes = [...countIssues, ...modelChanges].slice(0, 6);
@@ -144,8 +164,10 @@ export function parseJudgeAnswer(text: string): ParsedJudgeAnswer | null {
 }
 
 /**
- * Models to try, in order. Round 3: the 12-17 default (gemini-2.5-flash) was
- * shut down by Google on 2026-12-01, so every production check read "unknown".
+ * Models to try, in order. Round 3: the 12-17 default (gemini-2.5-flash) is
+ * listed by Google as shut down on 2026-12-01 and every production check read
+ * "unknown" (the error class was not logged, so http_404 is the likely, not
+ * proven, cause).
  * The judge now defaults to the image model (GEMINI_MODEL), which the key is
  * guaranteed to serve, and a separately configured judge model falls back to
  * it on a 404 / model-not-found 400.
