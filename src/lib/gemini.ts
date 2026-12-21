@@ -104,7 +104,9 @@ NON-NEGOTIABLE - THE BUILDING AND THE CAMERA DO NOT CHANGE:
 - If the room is awkward, cramped, irregular or oddly angled, keep it that way. Never simplify, square off, enlarge, idealize or "fix" the architecture.
 - Lighting direction and window light stay the same.
 
-If a requested furniture piece does not fit without changing the room, leave that piece out. Changing the building is never acceptable.`;
+If a requested furniture piece does not fit without changing the room, leave that piece out. Changing the building is never acceptable.
+
+Keep the floor tidy: no stacks of books, boxes or loose objects on the floor; the floor shows only the rug and the furniture.`;
 
 /**
  * Build the staging prompt. One shared structure block for every path and

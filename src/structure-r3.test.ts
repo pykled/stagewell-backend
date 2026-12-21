@@ -137,3 +137,12 @@ describe("retry feedback + staging prompt", () => {
     expect(p).toContain("If a window is on the wall behind the bed");
   });
 });
+
+describe("floor stays clear (Dillon 12-20: stacked books on the floor)", () => {
+  test("every staging prompt says no loose objects on the floor", () => {
+    for (const room of ROOM_TYPES) for (const style of STYLES) {
+      const p = buildStagingPrompt(room, style, { declutterOnly: false });
+      expect(p).toContain("no stacks of books, boxes or loose objects on the floor");
+    }
+  });
+});
