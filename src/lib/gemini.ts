@@ -67,15 +67,15 @@ const STYLE_LABELS: Record<RoomStyle, string> = {
   scandinavian: "Scandinavian",
 };
 
-const FURNITURE_BY_ROOM: Record<RoomType, string> = {
+export const FURNITURE_BY_ROOM: Record<RoomType, string> = {
   bedroom:
     "Queen/king bed with stylish bedding against the main wall, two nightstands with elegant table lamps, a decorative headboard, a cozy throw blanket, wall art only on bare wall. If a window is on the wall behind the bed, the headboard sits below the window sill and the window, its frame and its blinds stay fully visible above it: no art, mirror or panel in its place",
   "living-room":
     "Comfortable sofa with accent pillows, coffee table with decorative items, accent chair, floor lamp, gallery wall or large statement art piece, floating shelves with curated decor",
   kitchen:
-    "Bar stools at counter/island, pendant lights over island, small potted herbs, decorative cutting boards, stylish containers on counter, open shelving with ceramics",
+    "Bar stools at counter/island, small potted herbs, decorative cutting boards, stylish containers on counter, open shelving with ceramics",
   "dining-room":
-    "Dining table with 4-6 chairs, statement chandelier or pendant light, wall art or large mirror, sideboard or buffet with decor, table centerpiece with candles or flowers",
+    "Dining table with 4-6 chairs, wall art or large mirror, sideboard or buffet with decor, table centerpiece with candles or flowers",
   bathroom:
     "Plush towels on towel bars, decorative mirror with frame, small plant, bath mat, candles, stylish soap dispensers, wall-mounted art or prints",
   office:
@@ -104,9 +104,7 @@ NON-NEGOTIABLE - THE BUILDING AND THE CAMERA DO NOT CHANGE:
 - If the room is awkward, cramped, irregular or oddly angled, keep it that way. Never simplify, square off, enlarge, idealize or "fix" the architecture.
 - Lighting direction and window light stay the same.
 
-If a requested furniture piece does not fit without changing the room, leave that piece out. Changing the building is never acceptable.
-
-Keep the floor tidy: no stacks of books, boxes or loose objects on the floor; the floor shows only the rug and the furniture.`;
+If a requested furniture piece does not fit without changing the room, leave that piece out. Changing the building is never acceptable.`;
 
 /**
  * Build the staging prompt. One shared structure block for every path and
@@ -158,6 +156,7 @@ ADD NEW STAGING (${styleLabel} style):
 ${furniture}
 - Area rug to anchor the furniture grouping (if appropriate for the space)
 - Potted plants (floor and/or tabletop)
+- Keep the floor tidy: no stacks of books, boxes or loose clutter on the floor
 - Coordinated accent pieces and accessories
 - Ensure furniture placement makes sense for the room's actual layout and traffic flow; furniture sits in front of walls, never replaces or hides a door, window or opening
 
@@ -202,6 +201,8 @@ export interface GeminiUsage {
   promptTokenCount?: number;
   candidatesTokenCount?: number;
   totalTokenCount?: number;
+  /** Thinking tokens (billed at the output rate, not included in candidatesTokenCount). */
+  thoughtsTokenCount?: number;
 }
 
 export interface GeminiImageResult {
@@ -231,7 +232,7 @@ interface GeminiResponse {
 export function pickUsage(raw: unknown): GeminiUsage | undefined {
   if (!raw || typeof raw !== "object") return undefined;
   const out: GeminiUsage = {};
-  for (const k of ["promptTokenCount", "candidatesTokenCount", "totalTokenCount"] as const) {
+  for (const k of ["promptTokenCount", "candidatesTokenCount", "totalTokenCount", "thoughtsTokenCount"] as const) {
     const v = (raw as Record<string, unknown>)[k];
     if (typeof v === "number" && Number.isFinite(v) && v >= 0) out[k] = Math.floor(v);
   }

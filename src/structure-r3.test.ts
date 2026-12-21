@@ -64,8 +64,8 @@ describe("judge prompt: explicit checklist", () => {
 });
 
 describe("judge model + error classes", () => {
-  test("default judge model is the image model when GEMINI_JUDGE_MODEL is unset; a set one falls back to the image model", () => {
-    expect(resolveJudgeModels({ GEMINI_JUDGE_MODEL: undefined, GEMINI_MODEL: "img-model" })).toEqual(["img-model"]);
+  test("default judge model is the text default with the image model as fallback (round 4); a set one falls back to the image model", () => {
+    expect(resolveJudgeModels({ GEMINI_JUDGE_MODEL: undefined, GEMINI_MODEL: "img-model" })).toEqual(["gemini-3.5-flash-lite", "img-model"]);
     expect(resolveJudgeModels({ GEMINI_JUDGE_MODEL: "judge-x", GEMINI_MODEL: "img-model" })).toEqual(["judge-x", "img-model"]);
     expect(resolveJudgeModels({ GEMINI_JUDGE_MODEL: "img-model", GEMINI_MODEL: "img-model" })).toEqual(["img-model"]);
   });
@@ -139,10 +139,10 @@ describe("retry feedback + staging prompt", () => {
 });
 
 describe("floor stays clear (Dillon 12-20: stacked books on the floor)", () => {
-  test("every staging prompt says no loose objects on the floor", () => {
+  test("every staging prompt says no loose clutter on the floor (round 4 wording, staging only)", () => {
     for (const room of ROOM_TYPES) for (const style of STYLES) {
       const p = buildStagingPrompt(room, style, { declutterOnly: false });
-      expect(p).toContain("no stacks of books, boxes or loose objects on the floor");
+      expect(p).toContain("no stacks of books, boxes or loose clutter on the floor");
     }
   });
 });

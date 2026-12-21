@@ -277,7 +277,8 @@ export function costCentsFromUsage(usage: GeminiUsage | undefined, size: ImageSi
   if (!usage || !prices) return generationCostCents(size);
   const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0);
   const prompt = n(usage.promptTokenCount);
-  const output = n(usage.candidatesTokenCount);
+  // Thinking tokens are billed at the output rate (Checker r1 LOW-1).
+  const output = n(usage.candidatesTokenCount) + n(usage.thoughtsTokenCount);
   // A usage block with no usable counts says nothing about cost: keep the size estimate.
   if (prompt === 0 && output === 0) return generationCostCents(size);
   const c = Math.round(((prompt * prices.inputUsdPerM + output * prices.outputUsdPerM) / 1_000_000) * 100);
@@ -285,8 +286,10 @@ export function costCentsFromUsage(usage: GeminiUsage | undefined, size: ImageSi
 }
 
 /**
- * Judge price (USD / 1M tokens) when no env override is set. Round 3: the judge runs on
- * the image model by default (gemini-3.1-flash-image text rates: $0.50 in, $3 out).
+ * Judge price (USD / 1M tokens) when no env override is set. Round 4: the judge defaults to
+ * gemini-3.5-flash-lite (about $0.30 in / $2.50 out, not confirmed from the pricing page) and
+ * falls back to the image model (gemini-3.1-flash-image text rates: $0.50 in, $3 out); the
+ * higher pair is kept so cost_cents never under-reports. Thinking tokens bill as output.
  */
 export const JUDGE_PRICES_DEFAULT: TokenPrices = { inputUsdPerM: 0.5, outputUsdPerM: 3 };
 
@@ -300,7 +303,7 @@ const finiteCount = (v: unknown) => (typeof v === "number" && Number.isFinite(v)
 function tokenCostCents(usage: GeminiUsage | undefined, prices: TokenPrices | null): number | null {
   if (!usage || !prices) return null;
   const prompt = finiteCount(usage.promptTokenCount);
-  const output = finiteCount(usage.candidatesTokenCount);
+  const output = finiteCount(usage.candidatesTokenCount) + finiteCount(usage.thoughtsTokenCount);
   if (prompt === 0 && output === 0) return null;
   const c = ((prompt * prices.inputUsdPerM + output * prices.outputUsdPerM) / 1_000_000) * 100;
   return Number.isFinite(c) && c >= 0 ? c : null;

@@ -58,9 +58,9 @@ const envSchema = z.object({
   /** Regenerate once (with the judge's findings in the prompt) when the check fails. */
   STAGE_STRUCTURE_RETRY: z.enum(["0", "1"]).catch("1"),
   /**
-   * Vision model for the structure check (same key, text-only output). Unset → the image
-   * model (GEMINI_MODEL). Round 3: the old default gemini-2.5-flash was shut down by Google
-   * on 2026-12-01; a set model that 404s falls back to GEMINI_MODEL.
+   * Vision model for the structure check (same key, text-only output). Unset → JUDGE_MODEL_DEFAULT
+   * (gemini-3.5-flash-lite, round 4) with GEMINI_MODEL as the fallback on a 404 / model-not-found
+   * or a 400 that survives the prompt-mode retry. Set it to GEMINI_MODEL to use only the image model.
    */
   GEMINI_JUDGE_MODEL: z.string().min(1).optional().catch(undefined),
 

@@ -3,8 +3,8 @@
  * model rebuilt a sloped wall and moved a door; the user only found out after
  * the credit was spent).
  *
- * A vision model (GEMINI_JUDGE_MODEL when set, else the image model
- * GEMINI_MODEL with text output; same key) sees the BEFORE and AFTER photos,
+ * A vision model (GEMINI_JUDGE_MODEL when set, else JUDGE_MODEL_DEFAULT, with
+ * the image model GEMINI_MODEL as fallback; same key, text output) sees the BEFORE and AFTER photos,
  * downscaled to JUDGE_EDGE px, and answers a fixed JSON schema: counts of
  * windows, doors/openings and ceiling fixtures in each image (a mismatch is
  * hard evidence), plus walls / built-ins / camera field of view. Loose
@@ -63,6 +63,21 @@ export interface StructureCheckDeps {
  * fixtures such as smoke detectors are visible; still a few Gemini tiles.
  */
 export const JUDGE_EDGE = 1024;
+/**
+ * Round 4 (Checker r1 MED-1): the judge defaults to a current text model with
+ * structured-output support (live per Google's deprecations page on 2026-12-20,
+ * no shutdown announced). The image model is the fallback only: its model page
+ * lists structured output as not supported.
+ */
+export const JUDGE_MODEL_DEFAULT = "gemini-3.5-flash-lite";
+
+/** schema: responseSchema + JSON mime (text models). prompt: JSON asked for in the prompt (image models, and the 400 retry). */
+export type JudgeMode = "schema" | "prompt";
+
+/** Image-output models do not support structured output: send them the JSON-in-prompt body. */
+export function isImageModel(model: string): boolean {
+  return /image|banana/i.test(model);
+}
 export const JUDGE_TIMEOUT_MS_DEFAULT = 20_000;
 
 const COUNT_FIELD = (what: string) => ({ type: "INTEGER", description: `number of ${what}` });
@@ -107,13 +122,29 @@ IGNORE: furniture, rugs, lamps, wall art on bare wall, plants, bedding, boxes, c
 Report the counts honestly even when they match. Set structure_preserved and camera_preserved to true only if the checklist found no difference. In changes, be specific and brief, e.g. "the window above the bed became framed art", "a smoke detector was added to the ceiling", "the sloped wall on the left became a flat wall".`;
 }
 
+const FIELD_LINES = Object.entries(RESPONSE_SCHEMA.properties)
+  .map(([k, v]) => `- "${k}": ${v.type === "ARRAY" ? "array of strings" : v.type.toLowerCase()}, ${v.description}`)
+  .join("\n");
+
+/** Appended to the prompt in "prompt" mode, where no responseSchema is sent. */
+export const JSON_INSTRUCTION = `Answer with ONLY one JSON object, no prose and no code fence, with exactly these keys:\n${FIELD_LINES}`;
+
 /** One building-element count pair; a difference is a fixed, model-text-free issue string. */
 const COUNT_PAIRS: Array<[string, string, string]> = [
   ["windows_before", "windows_after", "window count"],
   ["doors_before", "doors_after", "door or opening count"],
   ["ceiling_fixtures_before", "ceiling_fixtures_after", "ceiling fixture count"],
-  ["wall_faces_before", "wall_faces_after", "wall face count"],
 ];
+
+/**
+ * Wall faces are counted noisily (a wardrobe or tall headboard can hide an
+ * alcove side, declutter can reveal one). Round 4 (Checker r1 MED-3): a
+ * difference of 1 counts only when the judge also says the walls changed
+ * (walls_preserved=false or a change sentence about a wall); 2 or more is hard.
+ */
+export const WALL_FACES_HARD_DELTA = 2;
+const WALL_CHANGE_TEXT = /\b(walls?|slope[sd]?|sloping|alcoves?|niches?|recess(es)?|bump-?outs?|soffits?|bulkheads?|knee wall|chimney breast)\b/i;
+const mentionsWallChange = (changes: string[]) => changes.some((c) => WALL_CHANGE_TEXT.test(c.replace(/\bwall[- ](art|decor|hanging|mirror|shel(f|ves)|clock|lamp|sconce)s?\b/gi, "")));
 
 /**
  * A sloped/angled area that shrank or grew this much is a wall change (12-17:
@@ -122,6 +153,13 @@ const COUNT_PAIRS: Array<[string, string, string]> = [
  */
 export const SLOPED_MIN_ABS_DELTA = 8;
 export const SLOPED_MIN_REL_DELTA = 0.4;
+/**
+ * Round 4 (Checker r1 LOW-3): from a before near 0% the relative rule is
+ * trivially met, so a flat room mis-estimated at 8-14% would fail. Below
+ * SLOPED_NEAR_ZERO the change must be at least SLOPED_NEAR_ZERO_ABS_DELTA points.
+ */
+export const SLOPED_NEAR_ZERO = 5;
+export const SLOPED_NEAR_ZERO_ABS_DELTA = 15;
 
 export interface ParsedJudgeAnswer {
   preserved: boolean;
@@ -136,10 +174,19 @@ export interface ParsedJudgeAnswer {
  */
 export function parseJudgeAnswer(text: string): ParsedJudgeAnswer | null {
   let raw: unknown;
+  const cleaned = text.trim().replace(/^```(?:json)?\s*|\s*```$/g, "");
   try {
-    raw = JSON.parse(text.trim().replace(/^```(?:json)?\s*|\s*```$/g, ""));
+    raw = JSON.parse(cleaned);
   } catch {
-    return null;
+    // Prompt mode (no responseSchema): the model may wrap the object in prose.
+    const start = cleaned.indexOf("{");
+    const end = cleaned.lastIndexOf("}");
+    if (start < 0 || end <= start) return null;
+    try {
+      raw = JSON.parse(cleaned.slice(start, end + 1));
+    } catch {
+      return null;
+    }
   }
   if (!raw || typeof raw !== "object") return null;
   const o = raw as Record<string, unknown>;
@@ -150,13 +197,20 @@ export function parseJudgeAnswer(text: string): ParsedJudgeAnswer | null {
   for (const [b, a, label] of COUNT_PAIRS) {
     if (isCount(o[b]) && isCount(o[a]) && o[b] !== o[a]) countIssues.push(`${label} changed from ${o[b]} to ${o[a]}`);
   }
+  const modelChanges = Array.isArray(o.changes) ? o.changes.filter((c): c is string => typeof c === "string").map((c) => redact(c).slice(0, 160)) : [];
+  const wb = o.wall_faces_before;
+  const wa = o.wall_faces_after;
+  if (isCount(wb) && isCount(wa) && wb !== wa) {
+    const hard = Math.abs(wa - wb) >= WALL_FACES_HARD_DELTA;
+    if (hard || o.walls_preserved === false || mentionsWallChange(modelChanges)) countIssues.push(`wall face count changed from ${wb} to ${wa}`);
+  }
   const sb = o.sloped_percent_before;
   const sa = o.sloped_percent_after;
   if (isPercent(sb) && isPercent(sa)) {
     const d = Math.abs(sa - sb);
-    if (d >= SLOPED_MIN_ABS_DELTA && d >= SLOPED_MIN_REL_DELTA * Math.max(sa, sb)) countIssues.push(`sloped wall area changed from about ${sb}% to ${sa}% of the photo`);
+    const nearZeroOk = sb >= SLOPED_NEAR_ZERO || d >= SLOPED_NEAR_ZERO_ABS_DELTA;
+    if (d >= SLOPED_MIN_ABS_DELTA && d >= SLOPED_MIN_REL_DELTA * Math.max(sa, sb) && nearZeroOk) countIssues.push(`sloped wall area changed from about ${sb}% to ${sa}% of the photo`);
   }
-  const modelChanges = Array.isArray(o.changes) ? o.changes.filter((c): c is string => typeof c === "string").map((c) => redact(c).slice(0, 160)) : [];
   const changes = [...countIssues, ...modelChanges].slice(0, 6);
   const confidence = typeof o.confidence === "number" && Number.isFinite(o.confidence) ? Math.max(0, Math.min(1, o.confidence)) : 0.5;
   const preserved = o.structure_preserved && o.camera_preserved && o.walls_preserved !== false && o.built_ins_preserved !== false && countIssues.length === 0;
@@ -168,12 +222,15 @@ export function parseJudgeAnswer(text: string): ParsedJudgeAnswer | null {
  * listed by Google as shut down on 2026-12-01 and every production check read
  * "unknown" (the error class was not logged, so http_404 is the likely, not
  * proven, cause).
- * The judge now defaults to the image model (GEMINI_MODEL), which the key is
- * guaranteed to serve, and a separately configured judge model falls back to
- * it on a 404 / model-not-found 400.
+ * Round 4 (Checker r1 MED-1): the judge defaults to JUDGE_MODEL_DEFAULT, a
+ * current text model with structured output; the image model (GEMINI_MODEL),
+ * which the key is guaranteed to serve, is the fallback on a 404 /
+ * model-not-found 400 or a 400 that survives the prompt-mode retry.
+ * GEMINI_JUDGE_MODEL overrides the default; set it to GEMINI_MODEL to use only
+ * the image model.
  */
 export function resolveJudgeModels(e: { GEMINI_JUDGE_MODEL?: string; GEMINI_MODEL: string }): string[] {
-  const primary = e.GEMINI_JUDGE_MODEL?.trim() || e.GEMINI_MODEL;
+  const primary = e.GEMINI_JUDGE_MODEL?.trim() || JUDGE_MODEL_DEFAULT;
   return primary === e.GEMINI_MODEL ? [primary] : [primary, e.GEMINI_MODEL];
 }
 
@@ -181,13 +238,24 @@ export function resolveJudgeModels(e: { GEMINI_JUDGE_MODEL?: string; GEMINI_MODE
 /** A fail needs the judge to be at least this sure, else the verdict is "unknown" (no retry). */
 export const FAIL_MIN_CONFIDENCE = 0.6;
 
-/** The exact generateContent body the judge sends. Exported for the dev relay harness. */
-export function buildJudgeBody(declutter: boolean, before: { base64: string; mimeType: string }, after: { base64: string; mimeType: string }): string {
+/**
+ * The exact generateContent body the judge sends. Exported for the dev relay harness.
+ * "schema": responseSchema + JSON mime type (text models). "prompt": no schema, the
+ * JSON shape is spelled out in the prompt and parseJudgeAnswer extracts it (image
+ * models, whose model pages list structured output as not supported, and the
+ * one-time retry after an http_400).
+ */
+export function buildJudgeBody(declutter: boolean, before: { base64: string; mimeType: string }, after: { base64: string; mimeType: string }, mode: JudgeMode = "schema"): string {
+  const prompt = mode === "prompt" ? `${buildJudgePrompt(declutter)}\n\n${JSON_INSTRUCTION}` : buildJudgePrompt(declutter);
+  const generationConfig =
+    mode === "prompt"
+      ? { responseModalities: ["TEXT"], temperature: 0 }
+      : { responseModalities: ["TEXT"], responseMimeType: "application/json", responseSchema: RESPONSE_SCHEMA, temperature: 0 };
   return JSON.stringify({
     contents: [
       {
         parts: [
-          { text: buildJudgePrompt(declutter) },
+          { text: prompt },
           { text: "FIRST image (original):" },
           { inlineData: { mimeType: before.mimeType, data: before.base64 } },
           { text: "SECOND image (edit):" },
@@ -196,7 +264,7 @@ export function buildJudgeBody(declutter: boolean, before: { base64: string; mim
       },
     ],
     // TEXT only: required when the judge runs on the image model, harmless on text models.
-    generationConfig: { responseModalities: ["TEXT"], responseMimeType: "application/json", responseSchema: RESPONSE_SCHEMA, temperature: 0 },
+    generationConfig,
   });
 }
 
@@ -229,12 +297,18 @@ export async function checkStructure(input: StructureCheckInput, deps: Structure
   } catch {
     /* send full size */
   }
-  const body = buildJudgeBody(input.declutter, before, after);
+  const bodyFor = (mode: JudgeMode) => buildJudgeBody(input.declutter, before, after, mode);
   // One timeout for the whole check, fallback included (it never extends the request deadline).
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), deps.timeoutMs ?? JUDGE_TIMEOUT_MS_DEFAULT);
   try {
+    // At most one prompt-mode retry per check (Checker r1 MED-1), so calls <= models.length + 1.
+    let promptRetryUsed = false;
+    let mode: JudgeMode = "schema";
+    let sameModelRetry = false;
     for (let i = 0; i < models.length; i++) {
+      if (!sameModelRetry) mode = isImageModel(models[i]!) ? "prompt" : "schema";
+      sameModelRetry = false;
       model = models[i]!;
       const url = buildGeminiUrl(model);
       try {
@@ -245,7 +319,7 @@ export async function checkStructure(input: StructureCheckInput, deps: Structure
       const res = await (deps.fetch ?? fetch)(url, {
         method: "POST",
         headers: { "x-goog-api-key": apiKey, "Content-Type": "application/json" },
-        body,
+        body: bodyFor(mode),
         signal: controller.signal,
       });
       let data: JudgeResponse | null = null;
@@ -259,6 +333,22 @@ export async function checkStructure(input: StructureCheckInput, deps: Structure
         if (i + 1 < models.length && isModelMissing(res.status, data)) {
           fallbackFrom = cls;
           continue;
+        }
+        if (res.status === 400 && !isModelMissing(res.status, data)) {
+          // The request shape was rejected (e.g. responseSchema on a model without
+          // structured output): retry once on the same model in prompt mode.
+          if (mode === "schema" && !promptRetryUsed) {
+            promptRetryUsed = true;
+            fallbackFrom = cls;
+            mode = "prompt";
+            sameModelRetry = true;
+            i--;
+            continue;
+          }
+          if (i + 1 < models.length) {
+            fallbackFrom = cls;
+            continue;
+          }
         }
         return unknown(cls);
       }
