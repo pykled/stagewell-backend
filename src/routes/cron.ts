@@ -215,11 +215,13 @@ export function createCronRouter(deps: CronDeps = defaultDeps) {
     const skipped: Counter = {};
     let sent = 0, queued = 0, failed = 0, wouldSend = 0, markErrors = 0;
 
-    // Intro purchases of the monthly Pro SKU in the last 60 days that were applied to a profile.
+    // Intro periods of the monthly Pro SKU in the last 60 days that were applied to a profile.
     const { data: events, error: eErr } = await supabase
       .from("webhook_events")
       .select("event_id, user_id, payload, created_at")
-      .eq("event_type", "INITIAL_PURCHASE")
+      // RENEWAL too: RC reports an intro month on an Apple ID that subscribed before (lapsed
+      // resubscribe, or a receipt moved by TRANSFER) as RENEWAL with period_type INTRO (2026-12-21).
+      .in("event_type", ["INITIAL_PURCHASE", "RENEWAL"])
       .eq("product_id", PRO_MONTHLY_PRODUCT_ID)
       .eq("environment", "PRODUCTION")
       .is("error", null)

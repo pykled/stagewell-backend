@@ -43,7 +43,14 @@
  *
  * Environment:
  *   SANDBOX events are recorded in webhook_events but do not touch profiles or
- *   credits unless REVENUECAT_PROCESS_SANDBOX=true (TestFlight purchases are free).
+ *   credits unless REVENUECAT_PROCESS_SANDBOX=true (TestFlight purchases are free),
+ *   or the resolved user is on REVENUECAT_SANDBOX_TESTERS (comma-separated Supabase
+ *   uuids, exact emails, or `local+*@domain` patterns; see isSandboxTester). A
+ *   sandbox event that is not processed still records the user it resolved to and
+ *   error `sandbox_not_processed`, so the row says whose purchase it was and why
+ *   nothing was granted, and a redelivery after the user is allowlisted processes
+ *   it (once: the grant key is the RC event id). (Incident 2026-12-21: a TestFlight
+ *   intro purchase was stored with user_id NULL and no error.)
  *
  * User resolution:
  *   app_user_id, original_app_user_id and aliases are searched for a Supabase
@@ -389,6 +396,8 @@ export interface RevenuecatWebhookDeps {
   getSupabase: () => SupabaseClient | null;
   getSecret: () => string | undefined;
   processSandbox: () => boolean;
+  /** Allowlist entries for SANDBOX processing (see isSandboxTester). Optional; defaults to the env. */
+  sandboxTesters?: () => string[];
   isProduction: () => boolean;
 }
 
@@ -396,6 +405,7 @@ const defaultDeps: RevenuecatWebhookDeps = {
   getSupabase: getSupabaseAdmin,
   getSecret: () => env.REVENUECAT_WEBHOOK_SECRET,
   processSandbox: () => /^(1|true|yes)$/i.test(process.env.REVENUECAT_PROCESS_SANDBOX ?? ""),
+  sandboxTesters: () => parseTesterList(process.env.REVENUECAT_SANDBOX_TESTERS),
   isProduction: () => env.NODE_ENV === "production",
 };
 
@@ -499,9 +509,27 @@ export function createRevenuecatWebhookRouter(deps: RevenuecatWebhookDeps = defa
     };
 
     // ── 5. Sandbox gate ─────────────────────────────────────────────────────
+    //    Resolution here is read-only. A non-tester's event records its user and the
+    //    reason; nothing else is written (no claims, no profile, no credits).
     if (rcEnv === "SANDBOX" && !deps.processSandbox()) {
-      log("info", "sandbox_recorded_only", base);
-      return c.json({ ok: true, sandbox: true });
+      let sbUser: string | null = null;
+      let tester = false;
+      try {
+        const r = TRANSFER_EVENTS.has(eventType)
+          ? (Array.isArray(event.transferred_to) ? await resolveIds(supabase, null, idList(event.transferred_to)) : null)
+          : await resolveUser(supabase, event);
+        sbUser = r?.userId ?? null;
+        if (sbUser) tester = await isSandboxTester(supabase, sbUser, deps.sandboxTesters?.() ?? []);
+      } catch (err) {
+        // Fail closed: an unreadable allowlist or profile lookup never turns sandbox processing on.
+        log("warn", "sandbox_tester_check_failed", { ...base, error: (err instanceof Error ? err.message : String(err)).slice(0, 120) });
+      }
+      if (!tester) {
+        await supabase.from("webhook_events").update({ user_id: sbUser, error: "sandbox_not_processed" }).eq("event_id", eventId);
+        log("info", "sandbox_recorded_only", { ...base, user: fp(sbUser) });
+        return c.json({ ok: true, sandbox: true });
+      }
+      log("info", "sandbox_tester", { ...base, user: fp(sbUser) });
     }
 
     // ── 6. Resolve user + process ───────────────────────────────────────────
@@ -701,6 +729,54 @@ async function processEvent(
   }
 
   return { outcome: "ignored" };
+}
+
+// ─── Sandbox testers ──────────────────────────────────────────────────────────
+
+/** REVENUECAT_SANDBOX_TESTERS → trimmed, lower-cased, non-empty entries (at most 50). */
+export function parseTesterList(raw: string | undefined): string[] {
+  return (raw ?? "").split(",").map((x) => x.trim().toLowerCase()).filter(Boolean).slice(0, 50);
+}
+
+const EMAIL_PLUS_PATTERN = /^([^@*+\s]+)\+\*@([^@*\s]+)$/;
+
+/**
+ * One allowlist entry against one email (both compared lower-case):
+ *   `name@domain`    exact match
+ *   `name+*@domain`  name+<anything>@domain (the tag must be present)
+ * Any other wildcard form is rejected, so an entry can never widen to a whole domain.
+ */
+export function emailMatchesEntry(email: string, entry: string): boolean {
+  const e = email.trim().toLowerCase();
+  const x = entry.trim().toLowerCase();
+  if (!e || !x) return false;
+  const m = EMAIL_PLUS_PATTERN.exec(x);
+  if (m) {
+    const [, local, domain] = m;
+    const at = e.lastIndexOf("@");
+    if (at < 0 || e.slice(at + 1) !== domain) return false;
+    const lp = e.slice(0, at);
+    return lp.startsWith(`${local}+`) && lp.length > local!.length + 1;
+  }
+  if (x.includes("*")) return false;
+  return e === x;
+}
+
+/**
+ * Is this resolved Supabase user allowed to have SANDBOX events processed? UUID entries
+ * match the id; email entries need one auth.users lookup (skipped when there are none).
+ * Lookup errors return false (fail closed).
+ */
+export async function isSandboxTester(supabase: SupabaseClient, userId: string, entries: readonly string[]): Promise<boolean> {
+  if (entries.length === 0) return false;
+  const uid = userId.toLowerCase();
+  if (entries.some((x) => isUuid(x) && x.toLowerCase() === uid)) return true;
+  const emailEntries = entries.filter((x) => x.includes("@"));
+  if (emailEntries.length === 0) return false;
+  const { data, error } = await supabase.auth.admin.getUserById(userId);
+  const email = error ? null : data?.user?.email ?? null;
+  if (!email) return false;
+  return emailEntries.some((x) => emailMatchesEntry(email, x));
 }
 
 // ─── TRANSFER ─────────────────────────────────────────────────────────────────

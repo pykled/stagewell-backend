@@ -31,6 +31,8 @@ const envSchema = z.object({
   REVENUECAT_WEBHOOK_SECRET: z.string().optional(),
   /** "true" lets SANDBOX events change profiles/credits; otherwise they are only recorded. */
   REVENUECAT_PROCESS_SANDBOX: z.string().optional(),
+  /** Comma list: Supabase uuids, exact emails, or local+*@domain. Their SANDBOX events are processed (TestFlight QA). */
+  REVENUECAT_SANDBOX_TESTERS: z.string().optional(),
 
   // Google Gemini — server-side image generation for POST /api/stage.
   // The key must never be shipped in the app bundle again, and travels ONLY in
