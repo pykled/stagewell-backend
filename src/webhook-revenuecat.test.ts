@@ -29,10 +29,18 @@ class FakeDb {
   /** Fails the next upsert on the named table once (simulates a transient write failure). */
   upsertErrorOnce: { table: string; code: string; message: string; details?: string } | null = null;
   upserts: Array<{ table: string; rows: Row[]; ignoreDuplicates: boolean }> = [];
+  /** auth.users stand-in for the sandbox tester allowlist (email entries). */
+  users: Record<string, { email: string | null }> = {};
+  userLookups = 0;
 
   client(): SupabaseClient {
     const db = this;
     return {
+      auth: { admin: { async getUserById(id: string) {
+        db.userLookups += 1;
+        const u = db.users[id];
+        return u ? { data: { user: { id, email: u.email } }, error: null } : { data: { user: null }, error: { message: "User not found" } };
+      } } },
       from(table: string) {
         return new Query(db, table);
       },
@@ -124,6 +132,7 @@ class Query {
 
 let db: FakeDb;
 let sandbox = false;
+let testers: string[] = [];
 let secret: string | undefined = SECRET;
 let production = true;
 let app: Hono;
@@ -133,6 +142,7 @@ let logged: string[] = [];
 beforeEach(() => {
   db = new FakeDb();
   sandbox = false;
+  testers = [];
   secret = SECRET;
   production = true;
   app = new Hono();
@@ -142,6 +152,7 @@ beforeEach(() => {
       getSupabase: () => db.client(),
       getSecret: () => secret,
       processSandbox: () => sandbox,
+      sandboxTesters: () => testers,
       isProduction: () => production,
     }),
   );
@@ -984,5 +995,128 @@ describe("resolution reasons", () => {
     const out = logged.join("\n");
     expect(out).toMatch(/"app_user":"anon:[0-9a-f]{10}"/);
     expect(out).not.toContain("2a6059a7");
+  });
+});
+
+// ─── 2026-12-21 intro-credits incident: TestFlight intro purchase granted nothing ─────────────
+// Live evidence: SANDBOX TRANSFER then SANDBOX RENEWAL (period_type INTRO, app_user_id = the
+// Supabase uid, original_app_user_id = the device's anonymous id) were stored with user_id NULL
+// and no error, because the sandbox gate returned before user resolution. Nothing showed whose
+// purchase it was or why nothing was granted, and there was no way to let a tester's sandbox
+// purchase grant without turning sandbox processing on for every TestFlight install.
+describe("sandbox testers (intro-credits 1221)", () => {
+  const INC_ANON = "$RCAnonymousID:370be5db5aa94b4c9d3b1f6f0e0a1b2c";
+  /** The incident's RENEWAL, shape as stored live (ids replaced). */
+  const incidentRenewal = (over: Partial<RCEvent> = {}) => ev({
+    type: "RENEWAL", environment: "SANDBOX", period_type: "INTRO",
+    app_user_id: USER, original_app_user_id: INC_ANON, aliases: [INC_ANON, USER],
+    product_id: "professional_monthly_19", expiration_at_ms: Date.now() + DAY, purchased_at_ms: Date.now(), ...over,
+  });
+  const grants = () => db.rpcs.filter((r) => r.name === "server_grant_subscription_credits");
+
+  test("not a tester: nothing mutates, but the row names the user and says why", async () => {
+    seedProfile();
+    const e = incidentRenewal();
+    const r = await post(e);
+    expect(r.body).toEqual({ ok: true, sandbox: true });
+    expect(db.profile(USER)!.plan).toBe("free");
+    expect(grants()).toEqual([]);
+    expect(db.tables.subscription_claims).toEqual([]);
+    const row = db.event(e.id)!;
+    expect(row.user_id).toBe(USER);
+    expect(row.error).toBe("sandbox_not_processed");
+  });
+
+  test("tester by uuid: the incident RENEWAL (INTRO) grants the period once, key = this event", async () => {
+    seedProfile();
+    testers = [USER];
+    const e = incidentRenewal();
+    const r = await post(e);
+    expect(r.body).toEqual({ ok: true, outcome: "active" });
+    expect(db.profile(USER)!.plan).toBe("professional");
+    expect(db.profile(USER)!.subscription_product_id).toBe("professional_monthly_19");
+    expect(grants()).toEqual([{ name: "server_grant_subscription_credits", args: { p_user_id: USER, p_plan: "professional", p_event_id: e.id } }]);
+    expect(db.event(e.id)!.error ?? null).toBeNull();
+    // RC redelivery of the same event: duplicate, no second grant call.
+    expect((await post(e)).body).toEqual({ ok: true, duplicate: true });
+    expect(grants().length).toBe(1);
+  });
+
+  test("an event recorded before the tester was allowlisted is processed on redelivery, once", async () => {
+    seedProfile();
+    const e = incidentRenewal();
+    await post(e);
+    expect(grants()).toEqual([]);
+    testers = [USER];
+    expect((await post(e)).body).toEqual({ ok: true, outcome: "active" });
+    expect((await post(e)).body).toEqual({ ok: true, duplicate: true });
+    expect(grants().length).toBe(1);
+  });
+
+  test("tester by email, exact and local+* pattern; lookups only when an email entry exists", async () => {
+    seedProfile();
+    db.users[USER] = { email: "Tester+Paywall@Example.com" };
+    testers = [OTHER];
+    await post(incidentRenewal());
+    expect(db.userLookups).toBe(0);
+    expect(grants()).toEqual([]);
+    testers = ["tester+*@example.com"];
+    await post(incidentRenewal());
+    expect(grants().length).toBe(1);
+    testers = ["tester+paywall@example.com"];
+    await post(incidentRenewal());
+    expect(grants().length).toBe(2);
+  });
+
+  test("email patterns never over-match", async () => {
+    seedProfile();
+    for (const [email, entry] of [
+      ["tester@example.com", "tester+*@example.com"],        // no +tag
+      ["eviltester+x@example.com", "tester+*@example.com"], // different local part
+      ["tester+x@example.com.evil.io", "tester+*@example.com"],
+      ["tester+x@example.com", "*@example.com"],             // bare wildcards are not supported
+      ["tester+x@example.com", ""],
+    ] as const) {
+      db.users[USER] = { email };
+      testers = [entry];
+      await post(incidentRenewal());
+    }
+    expect(grants()).toEqual([]);
+  });
+
+  test("tester lookup failure is fail-closed (recorded only)", async () => {
+    seedProfile();
+    testers = ["someone@example.com"]; // USER has no auth.users row in the fake
+    const e = incidentRenewal();
+    expect((await post(e)).body).toEqual({ ok: true, sandbox: true });
+    expect(grants()).toEqual([]);
+    expect(db.event(e.id)!.error).toBe("sandbox_not_processed");
+  });
+
+  test("the tester allowlist never touches PRODUCTION handling", async () => {
+    seedProfile();
+    testers = [];
+    await post(incidentRenewal({ environment: "PRODUCTION" }));
+    expect(grants().length).toBe(1);
+  });
+
+  test("unresolvable sandbox event still records why", async () => {
+    const e = incidentRenewal({ app_user_id: INC_ANON, aliases: [INC_ANON], original_app_user_id: INC_ANON });
+    expect((await post(e)).body).toEqual({ ok: true, sandbox: true });
+    expect(db.event(e.id)!.error).toBe("sandbox_not_processed");
+    expect(db.event(e.id)!.user_id).toBeNull();
+  });
+
+  test("sandbox TRANSFER: recorded with the destination; claims only for a tester", async () => {
+    seedProfile();
+    const t1 = transfer([OTHER, INC_ANON], [USER, "$RCAnonymousID:aaaabbbbccccddddeeeeffff00001111"], { environment: "SANDBOX" });
+    expect((await post(t1)).body.sandbox).toBe(true);
+    expect(db.event(t1.id)!.user_id).toBe(USER);
+    expect(db.event(t1.id)!.error).toBe("sandbox_not_processed");
+    expect(db.tables.subscription_claims).toEqual([]);
+    testers = [USER];
+    const t2 = transfer([INC_ANON], [USER], { environment: "SANDBOX" });
+    expect((await post(t2)).body).toMatchObject({ ok: true, outcome: "transfer_linked" });
+    expect(db.tables.subscription_claims).toEqual([{ rc_app_user_id: INC_ANON, supabase_user_id: USER }]);
   });
 });

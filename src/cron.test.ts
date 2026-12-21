@@ -344,6 +344,20 @@ describe("POST /api/cron/monthly-grants", () => {
 // ─── renewal-notices ──────────────────────────────────────────────────────────
 
 describe("POST /api/cron/renewal-notices", () => {
+  // 2026-12-21 incident: RevenueCat reports an Apple ID that subscribed before (a lapsed
+  // resubscribe, or a receipt moved by TRANSFER) as RENEWAL, still with period_type INTRO.
+  // That intro month renews at $19 like any other and needs the same §17602 notice.
+  test("an intro month that arrived as a RENEWAL (period_type INTRO) gets the notice too", async () => {
+    introPurchase(nowMs + 3 * DAY, { event_id: "evt_intro_renewal", event_type: "RENEWAL" });
+    const r = await post("renewal-notices");
+    expect(r.body).toMatchObject({ checked: 1, sent: 1 });
+    expect(db.tables.notices[0]).toMatchObject({ request_id: "intro_renewal:evt_intro_renewal", status: "sent" });
+  });
+  test("a NORMAL-period RENEWAL never gets an intro notice", async () => {
+    introPurchase(nowMs + 3 * DAY, { event_id: "evt_normal_renewal", event_type: "RENEWAL", payload: { purchased_at_ms: nowMs - 27 * DAY, expiration_at_ms: nowMs + 3 * DAY, period_type: "NORMAL" } });
+    const r = await post("renewal-notices");
+    expect(r.body).toMatchObject({ checked: 0, sent: 0 });
+  });
   test("an intro month ending in 3 days gets exactly one notice, recorded without the address", async () => {
     introPurchase(nowMs + 3 * DAY);
     const r = await post("renewal-notices");
