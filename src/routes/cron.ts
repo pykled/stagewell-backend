@@ -149,22 +149,23 @@ export function createCronRouter(deps: CronDeps = defaultDeps) {
       const ctx = { user: fp(userId) };
 
       // Anchor: newest PRODUCTION INITIAL_PURCHASE / RENEWAL for the annual SKU that was applied.
+      // webhook_events has no created_at; processed_at is its insert time (default now(), re-set when a failed event is retried).
       const { data: anchors, error: aErr } = await supabase
         .from("webhook_events")
-        .select("event_id, event_type, payload, created_at")
+        .select("event_id, event_type, payload, processed_at")
         .eq("user_id", userId)
         .eq("product_id", PRO_ANNUAL_PRODUCT_ID)
         .eq("environment", "PRODUCTION")
         .in("event_type", ["INITIAL_PURCHASE", "RENEWAL"])
         .is("error", null)
-        .order("created_at", { ascending: false })
+        .order("processed_at", { ascending: false })
         .limit(5);
       if (aErr) { log("error", "anchor_lookup", { ...ctx, code: aErr.code }); bump(skipped, "lookup_error"); continue; }
 
       let anchor: { eventId: string; purchasedMs: number } | null = null;
       for (const row of (anchors ?? []) as Array<Record<string, unknown>>) {
         const payload = (row.payload ?? {}) as Record<string, unknown>;
-        const ms = finiteMs(payload.purchased_at_ms) ?? finiteMs(payload.event_timestamp_ms) ?? parseMs(row.created_at);
+        const ms = finiteMs(payload.purchased_at_ms) ?? finiteMs(payload.event_timestamp_ms) ?? parseMs(row.processed_at);
         if (ms === null || typeof row.event_id !== "string") continue;
         if (!anchor || ms > anchor.purchasedMs) anchor = { eventId: row.event_id, purchasedMs: ms };
       }
@@ -218,7 +219,7 @@ export function createCronRouter(deps: CronDeps = defaultDeps) {
     // Intro periods of the monthly Pro SKU in the last 60 days that were applied to a profile.
     const { data: events, error: eErr } = await supabase
       .from("webhook_events")
-      .select("event_id, user_id, payload, created_at")
+      .select("event_id, user_id, payload, processed_at")
       // RENEWAL too: RC reports an intro month on an Apple ID that subscribed before (lapsed
       // resubscribe, or a receipt moved by TRANSFER) as RENEWAL with period_type INTRO (2026-12-21).
       .in("event_type", ["INITIAL_PURCHASE", "RENEWAL"])
@@ -226,7 +227,7 @@ export function createCronRouter(deps: CronDeps = defaultDeps) {
       .eq("environment", "PRODUCTION")
       .is("error", null)
       .filter("payload->>period_type", "eq", "INTRO")
-      .gte("created_at", new Date(nowMs - INTRO_SCAN_DAYS * DAY_MS).toISOString());
+      .gte("processed_at", new Date(nowMs - INTRO_SCAN_DAYS * DAY_MS).toISOString());
     if (eErr) { log("error", "intro_lookup", { code: eErr.code }); return c.json({ error: "Database error" }, 500); }
 
     const intros = ((events ?? []) as Array<Record<string, unknown>>).filter((e) => typeof e.user_id === "string" && typeof e.event_id === "string");

@@ -35,7 +35,22 @@ function col(row: Row, key: string): unknown {
   return row[key];
 }
 
+/**
+ * Live column lists (information_schema, read-only query 2026-12-22). The fake answers a reference to any
+ * other column the way PostgREST does (42703) and records it in `badColumns`, which afterEach asserts is
+ * empty, so a route that names a column the real table lacks fails here instead of only in production.
+ */
+const SCHEMA: Record<string, ReadonlySet<string>> = {
+  webhook_events: new Set(["id", "event_id", "event_type", "user_id", "product_id", "environment", "payload", "processed_at", "error"]),
+  profiles: new Set(["user_id", "plan", "storage_bytes_used", "free_credits_reset_at", "created_at", "updated_at", "marketing_opt_in", "marketing_opt_in_at", "subscription_product_id", "subscription_expires_at", "subscription_will_renew", "subscription_updated_at"]),
+  credit_ledger: new Set(["id", "user_id", "delta", "reason", "source_id", "created_at", "request_id", "plan", "meta"]),
+  notices: new Set(["id", "user_id", "kind", "request_id", "due_at", "channel", "status", "sent_at", "meta", "created_at"]),
+};
+/** `meta->>request_id` names the column `meta`. */
+const baseCol = (key: string) => key.split("->")[0]!.trim();
+
 class FakeDb {
+  badColumns: string[] = [];
   tables: { profiles: Row[]; webhook_events: Row[]; credit_ledger: Row[]; notices: Row[] } = { profiles: [], webhook_events: [], credit_ledger: [], notices: [] };
   rpcs: Array<{ name: string; args: Row }> = [];
   rpcResult: Record<string, (args: Row) => unknown> = {};
@@ -66,19 +81,26 @@ class Query {
   private rowsIn: Row[] = [];
   private orderKey: { k: string; asc: boolean } | null = null;
   private lim: number | null = null;
+  private unknownCols: string[] = [];
   constructor(private db: FakeDb, private table: string) {}
-  select() { this.op = "select"; return this; }
-  insert(rows: Row | Row[]) { this.op = "insert"; this.rowsIn = Array.isArray(rows) ? rows : [rows]; return this; }
-  update(patch: Row) { this.op = "update"; this.patch = patch; return this; }
-  eq(k: string, v: unknown) { this.filters.push((r) => col(r, k) === v); return this; }
-  neq(k: string, v: unknown) { this.filters.push((r) => col(r, k) !== v); return this; }
-  in(k: string, vs: unknown[]) { this.filters.push((r) => vs.includes(col(r, k))); return this; }
-  is(k: string, v: unknown) { this.filters.push((r) => (col(r, k) ?? null) === v); return this; }
-  gt(k: string, v: string) { this.filters.push((r) => String(col(r, k)) > v); return this; }
-  gte(k: string, v: string) { this.filters.push((r) => String(col(r, k)) >= v); return this; }
-  lt(k: string, v: string) { this.filters.push((r) => String(col(r, k)) < v); return this; }
+  /** Every column the query names must exist on the live table. */
+  private use(...keys: string[]) {
+    const known = SCHEMA[this.table];
+    if (!known) { this.unknownCols.push(`${this.table}(table)`); return; }
+    for (const k of keys) { const c = baseCol(k); if (c && c !== "*" && !known.has(c)) this.unknownCols.push(`${this.table}.${c}`); }
+  }
+  select(cols = "*") { this.op = "select"; this.use(...cols.split(",")); return this; }
+  insert(rows: Row | Row[]) { this.op = "insert"; this.rowsIn = Array.isArray(rows) ? rows : [rows]; for (const r of this.rowsIn) this.use(...Object.keys(r)); return this; }
+  update(patch: Row) { this.op = "update"; this.patch = patch; this.use(...Object.keys(patch)); return this; }
+  eq(k: string, v: unknown) { this.use(k); this.filters.push((r) => col(r, k) === v); return this; }
+  neq(k: string, v: unknown) { this.use(k); this.filters.push((r) => col(r, k) !== v); return this; }
+  in(k: string, vs: unknown[]) { this.use(k); this.filters.push((r) => vs.includes(col(r, k))); return this; }
+  is(k: string, v: unknown) { this.use(k); this.filters.push((r) => (col(r, k) ?? null) === v); return this; }
+  gt(k: string, v: string) { this.use(k); this.filters.push((r) => String(col(r, k)) > v); return this; }
+  gte(k: string, v: string) { this.use(k); this.filters.push((r) => String(col(r, k)) >= v); return this; }
+  lt(k: string, v: string) { this.use(k); this.filters.push((r) => String(col(r, k)) < v); return this; }
   filter(k: string, opr: string, v: unknown) { if (opr !== "eq") throw new Error("fake: only eq"); return this.eq(k, v); }
-  order(k: string, o: { ascending?: boolean } = {}) { this.orderKey = { k, asc: o.ascending !== false }; return this; }
+  order(k: string, o: { ascending?: boolean } = {}) { this.use(k); this.orderKey = { k, asc: o.ascending !== false }; return this; }
   limit(n: number) { this.lim = n; return this; }
   private get t(): Row[] { return ((this.db.tables as unknown as Record<string, Row[]>)[this.table] ??= []); }
   private rows() {
@@ -90,14 +112,24 @@ class Query {
     if (this.lim !== null) out = out.slice(0, this.lim);
     return out;
   }
-  async maybeSingle() { return { data: this.rows()[0] ?? null, error: null }; }
-  then(resolve: (v: unknown) => void) { resolve(this.exec()); }
+  /** PostgREST answers an unknown column with 42703 (undefined_column) and no data. */
+  private schemaError() {
+    // Seeded rows must match the live table too, or a test could pass on a column that only the fake has.
+    for (const r of this.t) this.use(...Object.keys(r));
+    if (this.unknownCols.length === 0) return null;
+    this.db.badColumns.push(...this.unknownCols);
+    return { data: null, error: { code: "42703", message: `column ${this.unknownCols[0]} does not exist` } };
+  }
+  async maybeSingle() { return this.schemaError() ?? { data: this.rows()[0] ?? null, error: null }; }
+  then(resolve: (v: unknown) => void) { resolve(this.schemaError() ?? this.exec()); }
   private exec() {
     if (this.op === "insert") {
       const t = this.t;
       for (const row of this.rowsIn) {
         if (this.table === "notices" && t.some((r) => r.request_id === row.request_id)) return { error: { code: "23505", message: "duplicate key" } };
-        t.push({ id: this.db.nextId++, created_at: new Date().toISOString(), ...row });
+        const defaults: Row = { id: this.db.nextId++ };
+        if (SCHEMA[this.table]!.has("created_at")) defaults.created_at = new Date().toISOString();
+        t.push({ ...defaults, ...row });
       }
       return { error: null };
     }
@@ -149,7 +181,11 @@ beforeEach(() => {
   db.rpcResult.server_grant_subscription_credits = () => ({ granted: true, delta: 50 });
   db.rpcResult.get_user_credit_balance = () => 41;
 });
-afterEach(() => logSpies.forEach((s) => s.mockRestore()));
+afterEach(() => {
+  logSpies.forEach((s) => s.mockRestore());
+  // HIGH-1 (audit 2026-12-22): a query naming a column the live table lacks must fail the test that ran it.
+  expect(db.badColumns).toEqual([]);
+});
 
 async function post(path: string, auth: string | null = SECRET, query = "") {
   const headers: Record<string, string> = {};
@@ -166,17 +202,60 @@ function annualProfile(over: Row = {}) {
 function annualPurchase(purchasedMs: number, over: Row = {}) {
   db.tables.webhook_events.push({
     event_id: "evt_annual_1", event_type: "INITIAL_PURCHASE", user_id: USER, product_id: ANNUAL, environment: "PRODUCTION", error: null,
-    created_at: iso(purchasedMs), payload: { purchased_at_ms: purchasedMs, expiration_at_ms: purchasedMs + 365 * DAY, period_type: "NORMAL" }, ...over,
+    processed_at: iso(purchasedMs), payload: { purchased_at_ms: purchasedMs, expiration_at_ms: purchasedMs + 365 * DAY, period_type: "NORMAL" }, ...over,
   });
 }
 function introPurchase(expMs: number, over: Row = {}) {
   db.tables.webhook_events.push({
     event_id: "evt_intro_1", event_type: "INITIAL_PURCHASE", user_id: USER, product_id: MONTHLY, environment: "PRODUCTION", error: null,
-    created_at: iso(expMs - 30 * DAY), payload: { purchased_at_ms: expMs - 30 * DAY, expiration_at_ms: expMs, period_type: "INTRO", price: 4.99 }, ...over,
+    processed_at: iso(expMs - 30 * DAY), payload: { purchased_at_ms: expMs - 30 * DAY, expiration_at_ms: expMs, period_type: "INTRO", price: 4.99 }, ...over,
   });
   db.tables.profiles.push({ user_id: USER, plan: "professional", subscription_product_id: MONTHLY, subscription_expires_at: iso(expMs), subscription_will_renew: true });
   db.users[USER] = { email: EMAIL };
 }
+
+// ─── Live schema (HIGH-1, audit 2026-12-22) ──────────────────────────────────
+
+describe("cron queries match the live schema", () => {
+  test("the fake answers a nonexistent column with 42703, like PostgREST", async () => {
+    const r = (await db.client().from("webhook_events").select("event_id, created_at")) as unknown as { data: unknown; error: { code: string } | null };
+    expect(r.error?.code).toBe("42703");
+    expect(r.data).toBeNull();
+    expect(db.badColumns).toEqual(["webhook_events.created_at"]);
+    db.badColumns = []; // consumed by this self-test
+  });
+  test("monthly-grants: annual anchor found by processed_at → grant, no lookup_error", async () => {
+    annualProfile(); annualPurchase(nowMs - 40 * DAY);
+    db.rpcResult.server_grant_subscription_credits = () => ({ granted: true, delta: 50 });
+    const { status, body } = await post("monthly-grants");
+    expect(status).toBe(200);
+    expect(body.skipped.lookup_error).toBeUndefined();
+    expect(body.granted).toBe(1);
+  });
+  test("monthly-grants: newest anchor by purchase time wins even if an older event was processed later (retry)", async () => {
+    annualProfile();
+    const oldBuy = nowMs - 400 * DAY, newBuy = nowMs - 40 * DAY;
+    annualPurchase(newBuy, { event_id: "evt_new", event_type: "RENEWAL" });
+    annualPurchase(oldBuy, { event_id: "evt_old", processed_at: iso(nowMs - 1 * DAY) }); // retried yesterday
+    db.rpcResult.server_grant_subscription_credits = () => ({ granted: true, delta: 50 });
+    const { body } = await post("monthly-grants");
+    expect(body.granted).toBe(1);
+    expect(db.rpcs[0]!.args.p_event_id).toBe("annual:evt_new:1");
+  });
+  test("renewal-notices: runs (no 500) and the 60-day scan window is on processed_at", async () => {
+    introPurchase(nowMs + 2 * DAY);
+    const ok = await post("renewal-notices");
+    expect(ok.status).toBe(200);
+    expect(ok.body.sent).toBe(1);
+    // Same event but processed 61 days ago → outside the scan window, not even looked at.
+    db.tables.webhook_events = []; db.tables.profiles = []; db.tables.notices = []; sent = [];
+    introPurchase(nowMs + 2 * DAY, { processed_at: iso(nowMs - 61 * DAY) });
+    const old = await post("renewal-notices");
+    expect(old.status).toBe(200);
+    expect(old.body.sent).toBe(0);
+    expect(sent.length).toBe(0);
+  });
+});
 
 // ─── Auth ─────────────────────────────────────────────────────────────────────
 
