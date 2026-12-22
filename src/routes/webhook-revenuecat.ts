@@ -196,6 +196,21 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
  * Explicit table first; substring match kept for renamed SKUs of the same tier.
  * Returns null for an unknown product so it can never silently become professional.
  */
+/**
+ * Past its recorded expiry a period still counts for this long: RENEWAL webhooks land after the old
+ * period ends (delivery delay, Apple billing grace up to 16 days), and the downgrade clamp must still see
+ * the old tier then. Beyond it, with no EXPIRATION received, the recorded period is treated as over.
+ */
+const PREV_TIER_GRACE_MS = 30 * 86_400_000;
+
+/** Tier last applied to the profile: free when no product is recorded or its period ended past the grace. */
+export function previousTier(productId: unknown, expiresMs: number | null, nowMs: number): string {
+  const tier = tierFromProductId(productId);
+  if (!tier) return "free";
+  if (expiresMs !== null && expiresMs + PREV_TIER_GRACE_MS < nowMs) return "free";
+  return tier;
+}
+
 export function tierFromProductId(productId: unknown): Tier | null {
   if (typeof productId !== "string" || !productId) return null;
   const lower = productId.toLowerCase();
@@ -612,13 +627,15 @@ async function processEvent(
   // Current profile state, needed by every subscription branch.
   const { data: profile, error: readErr } = await supabase
     .from("profiles")
-    .select("plan, subscription_expires_at")
+    .select("subscription_product_id, subscription_expires_at")
     .eq("user_id", userId)
     .maybeSingle();
   if (readErr) throw fail("read_profile", readErr);
-  const prevTier = String(profile?.plan ?? "free");
   const currentExpiryMs = msOrNull(profile?.subscription_expires_at as string | null | undefined);
   const eventExpiryMs = finiteMs(event.expiration_at_ms);
+  // The tier we last applied, from the server-pinned subscription columns. Never profiles.plan:
+  // it is client-writable, and a user could set it to skip the downgrade clamp (audit 2026-12-22 MED-1).
+  const prevTier = previousTier(profile?.subscription_product_id, currentExpiryMs, Date.now());
 
   // ── INITIAL_PURCHASE / RENEWAL / upgrade PRODUCT_CHANGE ───────────────────
   if (ACTIVE_EVENTS.has(type) || CHANGE_EVENTS.has(type)) {
@@ -639,6 +656,12 @@ async function processEvent(
     // period cannot resurrect it either.
     if (eventExpiryMs !== null && currentExpiryMs !== null
         && (eventExpiryMs < currentExpiryMs || (eventExpiryMs === currentExpiryMs && prevTier === "free"))) {
+      return { outcome: "stale" };
+    }
+    // After an EXPIRATION (product cleared, expiry = when access ended, e.g. the refund time) a period
+    // that began before that end is the ended/refunded one arriving late; a new purchase begins after it.
+    const purchasedMs = finiteMs(event.purchased_at_ms);
+    if (!profile?.subscription_product_id && purchasedMs !== null && currentExpiryMs !== null && purchasedMs < currentExpiryMs) {
       return { outcome: "stale" };
     }
 
@@ -710,9 +733,12 @@ async function processEvent(
       .update({
         plan:                    "free",
         subscription_product_id: null,
-        // Keep the later of the two so a retried RENEWAL for a refunded period stays stale.
+        // Normal expiry: keep the later of the two. Refund: store when access ended (the event expiry,
+        // else now), never the old period end, or the user's next purchase would look stale until that
+        // date (audit 2026-12-22 MED-2). A late event for the refunded period is caught by purchased_at.
         subscription_expires_at: isoOrNull(
-          eventExpiryMs !== null && currentExpiryMs !== null ? Math.max(eventExpiryMs, currentExpiryMs) : (eventExpiryMs ?? currentExpiryMs),
+          refund ? (eventExpiryMs ?? Date.now())
+            : eventExpiryMs !== null && currentExpiryMs !== null ? Math.max(eventExpiryMs, currentExpiryMs) : (eventExpiryMs ?? currentExpiryMs),
         ),
         subscription_will_renew: false,
         subscription_updated_at: now,

@@ -312,7 +312,7 @@ describe("subscription lifecycle", () => {
   // (1.0.20: 3 × monthly = 150 / 450 / 1500), never to a top-up target, so banked
   // credits survive a downgrade up to what the new plan could ever hold.
   test("RENEWAL downgrade Scale→Professional clamps to the 150-credit bank cap", async () => {
-    seedProfile({ plan: "scale", subscription_expires_at: new Date(Date.now() - DAY).toISOString() });
+    seedProfile({ plan: "scale", subscription_product_id: "scale_monthly_39", subscription_expires_at: new Date(Date.now() - DAY).toISOString() });
     const e = ev({ type: "RENEWAL" });
     await post(e);
     expect(db.profile(USER)!.plan).toBe("professional");
@@ -321,13 +321,13 @@ describe("subscription lifecycle", () => {
   });
 
   test("RENEWAL downgrade Unlimited→Professional clamps to 150, Unlimited→Scale to 450", async () => {
-    seedProfile({ plan: "unlimited", subscription_expires_at: new Date(Date.now() - DAY).toISOString() });
+    seedProfile({ plan: "unlimited", subscription_product_id: "unlimited_monthly_99", subscription_expires_at: new Date(Date.now() - DAY).toISOString() });
     const e1 = ev({ type: "RENEWAL", product_id: "professional_monthly_19" });
     await post(e1);
     expect(db.rpcs.at(-1)?.args).toEqual({ p_user_id: USER, p_cap: 150, p_request_id: `downgrade_clamp:${e1.id}` });
 
     db.tables.profiles = [];
-    seedProfile({ plan: "unlimited", subscription_expires_at: new Date(Date.now() - DAY).toISOString() });
+    seedProfile({ plan: "unlimited", subscription_product_id: "unlimited_monthly_99", subscription_expires_at: new Date(Date.now() - DAY).toISOString() });
     const e2 = ev({ type: "RENEWAL", product_id: "scale_monthly_39" });
     await post(e2);
     expect(db.rpcs.at(-1)?.args).toEqual({ p_user_id: USER, p_cap: 450, p_request_id: `downgrade_clamp:${e2.id}` });
@@ -463,11 +463,13 @@ describe("subscription lifecycle", () => {
 
   test("a retried RENEWAL for a refunded period cannot resurrect it", async () => {
     seedProfile();
-    const end = Date.now() + 30 * DAY;
-    await post(ev({ type: "INITIAL_PURCHASE", product_id: "scale_monthly_39", expiration_at_ms: end }));
+    const start = Date.now() - 5 * DAY;
+    const end = start + 30 * DAY;
+    await post(ev({ type: "INITIAL_PURCHASE", product_id: "scale_monthly_39", purchased_at_ms: start, expiration_at_ms: end }));
     await post(ev({ type: "EXPIRATION", expiration_at_ms: Date.now() - 1000, expiration_reason: "CUSTOMER_SUPPORT" }));
     expect(db.profile(USER)!.plan).toBe("free");
-    const late = await post(ev({ type: "RENEWAL", product_id: "scale_monthly_39", expiration_at_ms: end }));
+    // RC payloads carry purchased_at_ms = the period start; the refunded period began before the refund.
+    const late = await post(ev({ type: "RENEWAL", product_id: "scale_monthly_39", purchased_at_ms: start, expiration_at_ms: end }));
     expect(late.body.outcome).toBe("stale");
     expect(db.profile(USER)!.plan).toBe("free");
     const next = await post(ev({ type: "INITIAL_PURCHASE", product_id: "scale_monthly_39", expiration_at_ms: end + 30 * DAY }));
@@ -1118,5 +1120,125 @@ describe("sandbox testers (intro-credits 1221)", () => {
     const t2 = transfer([INC_ANON], [USER], { environment: "SANDBOX" });
     expect((await post(t2)).body).toMatchObject({ ok: true, outcome: "transfer_linked" });
     expect(db.tables.subscription_claims).toEqual([{ rc_app_user_id: INC_ANON, supabase_user_id: USER }]);
+  });
+});
+
+// ─── Audit 2026-12-22 MED-1: prevTier comes from the pinned subscription columns, never profiles.plan ───
+// profiles.plan is client-writable (RLS update-own; the guard trigger pins only subscription_*), so a
+// user could set it to dodge the downgrade clamp or to make a deferred downgrade look like an upgrade.
+describe("MED-1: plan tampering cannot steer prevTier", () => {
+  const live = () => new Date(Date.now() + 5 * DAY).toISOString();
+
+  test("Unlimited subscriber sets plan='professional' then the downgrade RENEWAL lands: still clamps to 150", async () => {
+    seedProfile({ plan: "professional", subscription_product_id: "unlimited_monthly_99", subscription_expires_at: new Date(Date.now() - DAY).toISOString() });
+    const e = ev({ type: "RENEWAL", product_id: "professional_monthly_19" });
+    expect((await post(e)).body.outcome).toBe("active");
+    expect(db.rpcs.map((x) => x.name)).toEqual(["server_grant_subscription_credits", "clamp_credits_to_cap"]);
+    expect(db.rpcs[1]?.args).toEqual({ p_user_id: USER, p_cap: 150, p_request_id: `downgrade_clamp:${e.id}` });
+  });
+
+  test("Unlimited subscriber sets plan='free' then the downgrade RENEWAL lands: still clamps to 150", async () => {
+    seedProfile({ plan: "free", subscription_product_id: "unlimited_monthly_99", subscription_expires_at: new Date(Date.now() - DAY).toISOString() });
+    const e = ev({ type: "RENEWAL", product_id: "professional_monthly_19" });
+    await post(e);
+    expect(db.rpcs.at(-1)?.args).toEqual({ p_user_id: USER, p_cap: 150, p_request_id: `downgrade_clamp:${e.id}` });
+  });
+
+  test("plan='free' does not turn a deferred downgrade PRODUCT_CHANGE into an early upgrade + grant", async () => {
+    seedProfile({ plan: "free", subscription_product_id: "unlimited_monthly_99", subscription_expires_at: live() });
+    const r = await post(ev({ type: "PRODUCT_CHANGE", product_id: "unlimited_monthly_99", new_product_id: "professional_monthly_19" }));
+    expect(r.body.outcome).toBe("change_deferred");
+    expect(db.profile(USER)!.subscription_product_id).toBe("unlimited_monthly_99");
+    expect(db.rpcs.length).toBe(0);
+  });
+
+  test("plan='free' on a Scale subscriber: Scale→Professional PRODUCT_CHANGE stays deferred", async () => {
+    seedProfile({ plan: "free", subscription_product_id: "scale_monthly_39", subscription_expires_at: live() });
+    expect((await post(ev({ type: "PRODUCT_CHANGE", product_id: "scale_monthly_39", new_product_id: "professional_monthly_19" }))).body.outcome).toBe("change_deferred");
+    expect(db.rpcs.length).toBe(0);
+  });
+
+  test("self-harm: a fake plan='unlimited' on a Professional subscriber neither clamps a renewal nor defers a real upgrade", async () => {
+    seedProfile({ plan: "unlimited", subscription_product_id: "professional_monthly_19", subscription_expires_at: live() });
+    await post(ev({ type: "RENEWAL", product_id: "professional_monthly_19", expiration_at_ms: Date.now() + 35 * DAY }));
+    expect(db.rpcs.map((x) => x.name)).toEqual(["server_grant_subscription_credits"]);
+
+    db.tables.profiles = []; db.rpcs = [];
+    seedProfile({ plan: "unlimited", subscription_product_id: "professional_monthly_19", subscription_expires_at: live() });
+    const up = await post(ev({ type: "PRODUCT_CHANGE", product_id: "professional_monthly_19", new_product_id: "scale_monthly_39" }));
+    expect(up.body.outcome).toBe("upgraded");
+    expect(db.profile(USER)!.plan).toBe("scale");
+  });
+
+  test("no recorded product (null) → prevTier free: a first purchase grants and never clamps, whatever plan says", async () => {
+    seedProfile({ plan: "unlimited", subscription_product_id: null });
+    expect((await post(ev({ product_id: "professional_monthly_19" }))).body.outcome).toBe("active");
+    expect(db.rpcs.map((x) => x.name)).toEqual(["server_grant_subscription_credits"]);
+  });
+
+  test("a recorded product whose period ended long ago (missed EXPIRATION) counts as free", async () => {
+    seedProfile({ plan: "unlimited", subscription_product_id: "unlimited_monthly_99", subscription_expires_at: new Date(Date.now() - 90 * DAY).toISOString() });
+    expect((await post(ev({ product_id: "professional_monthly_19" }))).body.outcome).toBe("active");
+    expect(db.rpcs.map((x) => x.name)).toEqual(["server_grant_subscription_credits"]);
+  });
+});
+
+// ─── Audit 2026-12-22 MED-2: a refund must not block the user's next purchase ───
+describe("MED-2: refund EXPIRATION then a new purchase", () => {
+  test("annual refund mid-year, then a new monthly purchase: plan + credits apply", async () => {
+    seedProfile();
+    const buy = Date.now() - 20 * DAY;
+    const yearEnd = buy + 365 * DAY;
+    await post(ev({ product_id: "professional_annual_119", purchased_at_ms: buy, expiration_at_ms: yearEnd }));
+    const refundAt = Date.now() - 1000;
+    expect((await post(ev({ type: "EXPIRATION", product_id: "professional_annual_119", expiration_at_ms: refundAt, expiration_reason: "CUSTOMER_SUPPORT" }))).body.outcome).toBe("expired");
+    expect(db.profile(USER)!.subscription_expires_at).toBe(new Date(refundAt).toISOString());
+    db.rpcs = [];
+    const again = ev({ product_id: "professional_monthly_19", purchased_at_ms: Date.now(), expiration_at_ms: Date.now() + 30 * DAY });
+    expect((await post(again)).body.outcome).toBe("active");
+    expect(db.profile(USER)!.plan).toBe("professional");
+    expect(db.profile(USER)!.subscription_product_id).toBe("professional_monthly_19");
+    expect(db.rpcs).toEqual([{ name: "server_grant_subscription_credits", args: { p_user_id: USER, p_plan: "professional", p_event_id: again.id } }]);
+  });
+
+  test("annual refund, then a new annual purchase: applies with its own year", async () => {
+    seedProfile();
+    const buy = Date.now() - 100 * DAY;
+    await post(ev({ product_id: "professional_annual_119", purchased_at_ms: buy, expiration_at_ms: buy + 365 * DAY }));
+    await post(ev({ type: "EXPIRATION", product_id: "professional_annual_119", expiration_at_ms: Date.now() - 1000, expiration_reason: "CUSTOMER_SUPPORT" }));
+    const again = ev({ product_id: "professional_annual_119", purchased_at_ms: Date.now(), expiration_at_ms: Date.now() + 365 * DAY });
+    expect((await post(again)).body.outcome).toBe("active");
+    expect(db.profile(USER)!.subscription_product_id).toBe("professional_annual_119");
+  });
+
+  test("monthly refund, re-subscribe inside the refunded month: applies", async () => {
+    seedProfile();
+    const buy = Date.now() - 3 * DAY;
+    await post(ev({ product_id: "scale_monthly_39", purchased_at_ms: buy, expiration_at_ms: buy + 30 * DAY }));
+    await post(ev({ type: "EXPIRATION", product_id: "scale_monthly_39", expiration_at_ms: Date.now() - 1000, expiration_reason: "CUSTOMER_SUPPORT" }));
+    expect((await post(ev({ product_id: "professional_monthly_19", purchased_at_ms: Date.now(), expiration_at_ms: Date.now() + 30 * DAY }))).body.outcome).toBe("active");
+    expect(db.profile(USER)!.plan).toBe("professional");
+  });
+
+  test("a late RENEWAL for the refunded annual period (purchased before the refund) stays stale", async () => {
+    seedProfile();
+    const buy = Date.now() - 20 * DAY;
+    await post(ev({ product_id: "professional_annual_119", purchased_at_ms: buy, expiration_at_ms: buy + 365 * DAY }));
+    await post(ev({ type: "EXPIRATION", product_id: "professional_annual_119", expiration_at_ms: Date.now() - 1000, expiration_reason: "CUSTOMER_SUPPORT" }));
+    db.rpcs = [];
+    const late = await post(ev({ type: "RENEWAL", product_id: "professional_annual_119", purchased_at_ms: buy, expiration_at_ms: buy + 365 * DAY }));
+    expect(late.body.outcome).toBe("stale");
+    expect(db.profile(USER)!.plan).toBe("free");
+    expect(db.rpcs.length).toBe(0);
+  });
+
+  test("refund with no expiration_at_ms ends access now, not at the old period end", async () => {
+    seedProfile();
+    await post(ev({ product_id: "professional_annual_119", expiration_at_ms: Date.now() + 300 * DAY }));
+    const before = Date.now();
+    await post(ev({ type: "EXPIRATION", expiration_at_ms: undefined, expiration_reason: "CUSTOMER_SUPPORT" }));
+    const stored = Date.parse(db.profile(USER)!.subscription_expires_at);
+    expect(stored).toBeGreaterThanOrEqual(before - 1000);
+    expect(stored).toBeLessThanOrEqual(Date.now() + 1000);
   });
 });
