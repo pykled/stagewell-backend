@@ -1242,3 +1242,52 @@ describe("MED-2: refund EXPIRATION then a new purchase", () => {
     expect(stored).toBeLessThanOrEqual(Date.now() + 1000);
   });
 });
+
+// ─── Checker r1 MED-A: a refund payload carrying the OLD period end must not leave a future expiry ───
+describe("MED-A: refund EXPIRATION whose expiration_at_ms is the old period end", () => {
+  test("stored expiry is clamped to now, and a new annual purchase activates + grants credits", async () => {
+    seedProfile();
+    const buy = Date.now() - 20 * DAY;
+    const yearEnd = buy + 365 * DAY;
+    await post(ev({ product_id: "professional_annual_119", purchased_at_ms: buy, expiration_at_ms: yearEnd }));
+    const before = Date.now();
+    expect((await post(ev({ type: "EXPIRATION", product_id: "professional_annual_119", expiration_at_ms: yearEnd, expiration_reason: "CUSTOMER_SUPPORT" }))).body.outcome).toBe("expired");
+    const stored = Date.parse(db.profile(USER)!.subscription_expires_at);
+    expect(stored).toBeGreaterThanOrEqual(before);
+    expect(stored).toBeLessThanOrEqual(Date.now());
+    db.rpcs = [];
+    const again = ev({ product_id: "professional_annual_119", purchased_at_ms: Date.now() + 1, expiration_at_ms: Date.now() + 365 * DAY });
+    expect((await post(again)).body.outcome).toBe("active");
+    expect(db.profile(USER)!.plan).toBe("professional");
+    expect(db.rpcs).toEqual([{ name: "server_grant_subscription_credits", args: { p_user_id: USER, p_plan: "professional", p_event_id: again.id } }]);
+  });
+
+  test("a new monthly purchase after an old-period-end refund also applies", async () => {
+    seedProfile();
+    const buy = Date.now() - 20 * DAY;
+    await post(ev({ product_id: "professional_annual_119", purchased_at_ms: buy, expiration_at_ms: buy + 365 * DAY }));
+    await post(ev({ type: "EXPIRATION", product_id: "professional_annual_119", expiration_at_ms: buy + 365 * DAY, expiration_reason: "CUSTOMER_SUPPORT" }));
+    expect((await post(ev({ product_id: "scale_monthly_39", purchased_at_ms: Date.now() + 1, expiration_at_ms: Date.now() + 30 * DAY }))).body.outcome).toBe("active");
+    expect(db.profile(USER)!.plan).toBe("scale");
+  });
+
+  test("a refund payload carrying the refund time is stored unchanged", async () => {
+    seedProfile();
+    await post(ev({ product_id: "professional_annual_119", expiration_at_ms: Date.now() + 300 * DAY }));
+    const refundAt = Date.now() - 5000;
+    await post(ev({ type: "EXPIRATION", expiration_at_ms: refundAt, expiration_reason: "CUSTOMER_SUPPORT" }));
+    expect(db.profile(USER)!.subscription_expires_at).toBe(new Date(refundAt).toISOString());
+  });
+
+  test("a late RENEWAL for the refunded period stays stale after an old-period-end refund", async () => {
+    seedProfile();
+    const buy = Date.now() - 20 * DAY;
+    await post(ev({ product_id: "professional_annual_119", purchased_at_ms: buy, expiration_at_ms: buy + 365 * DAY }));
+    await post(ev({ type: "EXPIRATION", product_id: "professional_annual_119", expiration_at_ms: buy + 365 * DAY, expiration_reason: "CUSTOMER_SUPPORT" }));
+    db.rpcs = [];
+    const late = await post(ev({ type: "RENEWAL", product_id: "professional_annual_119", purchased_at_ms: buy, expiration_at_ms: buy + 365 * DAY }));
+    expect(late.body.outcome).toBe("stale");
+    expect(db.profile(USER)!.plan).toBe("free");
+    expect(db.rpcs.length).toBe(0);
+  });
+});

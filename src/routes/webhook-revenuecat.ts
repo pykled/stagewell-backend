@@ -192,11 +192,6 @@ export type ResolveReason = "no_user_id" | "no_profile" | "ambiguous_alias" | "a
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
- * Derive a subscription tier from a RevenueCat product identifier.
- * Explicit table first; substring match kept for renamed SKUs of the same tier.
- * Returns null for an unknown product so it can never silently become professional.
- */
-/**
  * Past its recorded expiry a period still counts for this long: RENEWAL webhooks land after the old
  * period ends (delivery delay, Apple billing grace up to 16 days), and the downgrade clamp must still see
  * the old tier then. Beyond it, with no EXPIRATION received, the recorded period is treated as over.
@@ -211,6 +206,11 @@ export function previousTier(productId: unknown, expiresMs: number | null, nowMs
   return tier;
 }
 
+/**
+ * Derive a subscription tier from a RevenueCat product identifier.
+ * Explicit table first; substring match kept for renamed SKUs of the same tier.
+ * Returns null for an unknown product so it can never silently become professional.
+ */
 export function tierFromProductId(productId: unknown): Tier | null {
   if (typeof productId !== "string" || !productId) return null;
   const lower = productId.toLowerCase();
@@ -734,10 +734,10 @@ async function processEvent(
         plan:                    "free",
         subscription_product_id: null,
         // Normal expiry: keep the later of the two. Refund: store when access ended (the event expiry,
-        // else now), never the old period end, or the user's next purchase would look stale until that
-        // date (audit 2026-12-22 MED-2). A late event for the refunded period is caught by purchased_at.
+        // capped at now), never the old period end, or the user's next purchase would look stale until that
+        // date (audit 2026-12-22 MED-2, Checker MED-A). A late event for the refunded period is caught by purchased_at.
         subscription_expires_at: isoOrNull(
-          refund ? (eventExpiryMs ?? Date.now())
+          refund ? Math.min(eventExpiryMs ?? Date.now(), Date.now())
             : eventExpiryMs !== null && currentExpiryMs !== null ? Math.max(eventExpiryMs, currentExpiryMs) : (eventExpiryMs ?? currentExpiryMs),
         ),
         subscription_will_renew: false,
